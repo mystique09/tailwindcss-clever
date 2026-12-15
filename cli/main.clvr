@@ -51,6 +51,9 @@ fun main(io: Io) {
   var contentPaths = Buf<String>()
   var contentInline = ""
   var flags = 0u32
+  var optMinify = false
+  var optOptimize = false
+  var optNoOptimize = false
   var runTests = false
   var scanOnly = false
 
@@ -70,8 +73,14 @@ fun main(io: Io) {
     } else if (a == "--content-str" && i + 1u64 < argc) {
       contentInline = String.fromUtf8(args.bytes(i + 1u64)) ?: ""
       i = i + 2u64
+    } else if (a == "--optimize") {
+      optOptimize = true
+      i = i + 1u64
+    } else if (a == "--no-optimize") {
+      optNoOptimize = true
+      i = i + 1u64
     } else if (a == "-m" || a == "--minify") {
-      flags = flags | FLAG_MINIFY
+      optMinify = true
       i = i + 1u64
     } else if (a == "--no-polyfills") {
       flags = flags | FLAG_NO_POLYFILLS
@@ -91,6 +100,13 @@ fun main(io: Io) {
     } else {
       i = i + 1u64
     }
+  }
+
+  if (optMinify) {
+    flags = flags | FLAG_MINIFY
+  }
+  if ((optOptimize || optMinify) && !optNoOptimize) {
+    flags = flags | FLAG_OPTIMIZE
   }
 
   if (runTests) {
