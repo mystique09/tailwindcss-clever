@@ -1,0 +1,752 @@
+package tailwindcss
+
+// Tailwind CSS v4.1.18 Utilities Part 1:
+// Accessibility, Position, Inset, Z-Index, Order, Grid, Float/Clear, Margin, Padding,
+// Box Sizing, Line Clamp, Display, Field Sizing, Aspect Ratio, Width/Height/Size,
+// Container & @container, Flexbox, Table, Columns, Break, Alignment, Gap, Space, Overflow.
+
+// ---- Static Utility Name Table (Layout) ----
+
+private fun isInsetPrefix(p: &String): Bool =
+  p == "inset" || p == "inset-x" || p == "inset-y" || p == "start" || p == "end" ||
+  p == "top" || p == "right" || p == "bottom" || p == "left"
+
+private fun isInsetStaticName(s: &String): Bool {
+  val neg = strStartsWith(s, "-")
+  val core = if (neg) { strSlice(s, 1u64, s.len) } else { s.share() }
+  if (!neg && strEndsWith(core, "-auto")) {
+    return isInsetPrefix(strSlice(core, 0u64, core.len - 5u64))
+  }
+  if (strEndsWith(core, "-full")) {
+    return isInsetPrefix(strSlice(core, 0u64, core.len - 5u64))
+  }
+  if (strEndsWith(core, "-px")) {
+    return isInsetPrefix(strSlice(core, 0u64, core.len - 3u64))
+  }
+  false
+}
+
+private fun isMarginPrefix(p: &String): Bool =
+  p == "m" || p == "mx" || p == "my" || p == "ms" || p == "me" ||
+  p == "mt" || p == "mr" || p == "mb" || p == "ml"
+
+private fun isMarginStaticName(s: &String): Bool {
+  val neg = strStartsWith(s, "-")
+  val core = if (neg) { strSlice(s, 1u64, s.len) } else { s.share() }
+  if (!neg && strEndsWith(core, "-auto")) {
+    return isMarginPrefix(strSlice(core, 0u64, core.len - 5u64))
+  }
+  if (strEndsWith(core, "-px")) {
+    return isMarginPrefix(strSlice(core, 0u64, core.len - 3u64))
+  }
+  false
+}
+
+private fun isPaddingStaticName(s: &String): Bool {
+  s == "p-px" || s == "px-px" || s == "py-px" || s == "ps-px" || s == "pe-px" ||
+  s == "pt-px" || s == "pr-px" || s == "pb-px" || s == "pl-px"
+}
+
+private fun isSizingRoot(r: &String): Bool =
+  r == "size" || r == "w" || r == "h" || r == "min-w" || r == "min-h" || r == "max-w" || r == "max-h"
+
+private fun isSizingSuffix(sf: &String): Bool =
+  sf == "full" || sf == "svw" || sf == "lvw" || sf == "dvw" || sf == "svh" || sf == "lvh" || sf == "dvh" ||
+  sf == "min" || sf == "max" || sf == "fit" || sf == "px"
+
+private fun isSizingStaticName(s: &String): Bool {
+  val dash = strRfindByte(s, 45u8, s.len)
+  if (dash != null) {
+    val d = dash
+    if (d > 0u64 && d + 1u64 < s.len) {
+      val r = strSlice(s, 0u64, d)
+      val sf = strSlice(s, d + 1u64, s.len)
+      if (isSizingRoot(r) && isSizingSuffix(sf)) { return true }
+    }
+  }
+  s == "size-auto" || s == "w-auto" || s == "h-auto" || s == "min-w-auto" || s == "min-h-auto" ||
+  s == "h-lh" || s == "min-h-lh" || s == "max-h-lh" ||
+  s == "w-screen" || s == "min-w-screen" || s == "max-w-screen" ||
+  s == "h-screen" || s == "min-h-screen" || s == "max-h-screen" ||
+  s == "max-w-none" || s == "max-h-none"
+}
+
+fun isLayoutStaticUtility(s: &String): Bool {
+  if (inWordList(s, "|sr-only|not-sr-only|pointer-events-none|pointer-events-auto|visible|invisible|collapse|static|fixed|absolute|relative|sticky|isolate|isolation-auto|order-none|float-start|float-end|float-right|float-left|float-none|clear-start|clear-end|clear-right|clear-left|clear-both|clear-none|box-border|box-content|block|inline-block|inline|hidden|inline-flex|table|inline-table|table-caption|table-cell|table-column|table-column-group|table-footer-group|table-header-group|table-row-group|table-row|flow-root|flex|grid|inline-grid|contents|list-item|field-sizing-content|field-sizing-fixed|container|flex-auto|flex-initial|flex-none|basis-auto|basis-full|basis-px|table-auto|table-fixed|caption-top|caption-bottom|border-collapse|border-separate|border-spacing-px|border-spacing-x-px|border-spacing-y-px|")) {
+    return true
+  }
+  if (isInsetStaticName(s) || isMarginStaticName(s) || isPaddingStaticName(s) || isSizingStaticName(s)) {
+    return true
+  }
+  if (inWordList(s, "|break-before-auto|break-before-avoid|break-before-all|break-before-avoid-page|break-before-page|break-before-left|break-before-right|break-before-column|break-inside-auto|break-inside-avoid|break-inside-avoid-page|break-inside-avoid-column|break-after-auto|break-after-avoid|break-after-all|break-after-avoid-page|break-after-page|break-after-left|break-after-right|break-after-column|grid-flow-row|grid-flow-col|grid-flow-dense|grid-flow-row-dense|grid-flow-col-dense|flex-row|flex-row-reverse|flex-col|flex-col-reverse|flex-wrap|flex-nowrap|flex-wrap-reverse|")) {
+    return true
+  }
+  inWordList(s, "|place-content-center|place-content-start|place-content-end|place-content-center-safe|place-content-end-safe|place-content-between|place-content-around|place-content-evenly|place-content-baseline|place-content-stretch|place-items-center|place-items-start|place-items-end|place-items-center-safe|place-items-end-safe|place-items-baseline|place-items-stretch|content-normal|content-center|content-start|content-end|content-center-safe|content-end-safe|content-between|content-around|content-evenly|content-baseline|content-stretch|items-center|items-start|items-end|items-center-safe|items-end-safe|items-baseline|items-baseline-last|items-stretch|justify-normal|justify-center|justify-start|justify-end|justify-center-safe|justify-end-safe|justify-between|justify-around|justify-evenly|justify-baseline|justify-stretch|justify-items-normal|justify-items-center|justify-items-start|justify-items-end|justify-items-center-safe|justify-items-end-safe|justify-items-stretch|place-self-auto|place-self-start|place-self-end|place-self-center|place-self-end-safe|place-self-center-safe|place-self-stretch|self-auto|self-start|self-end|self-center|self-end-safe|self-center-safe|self-stretch|self-baseline|self-baseline-last|justify-self-auto|justify-self-start|justify-self-end|justify-self-center|justify-self-end-safe|justify-self-center-safe|justify-self-stretch|gap-px|gap-x-px|gap-y-px|space-x-px|-space-x-px|space-y-px|-space-y-px|space-x-reverse|space-y-reverse|overflow-auto|overflow-hidden|overflow-clip|overflow-visible|overflow-scroll|overflow-x-auto|overflow-x-hidden|overflow-x-clip|overflow-x-visible|overflow-x-scroll|overflow-y-auto|overflow-y-hidden|overflow-y-clip|overflow-y-visible|overflow-y-scroll|overscroll-auto|overscroll-contain|overscroll-none|overscroll-x-auto|overscroll-x-contain|overscroll-x-none|overscroll-y-auto|overscroll-y-contain|overscroll-y-none|scroll-auto|scroll-smooth|")
+}
+
+// ---- Functional Utility Name Table (Layout) ----
+
+fun isLayoutFunctionalUtility(r: &String): Bool =
+  inWordList(r, "|inset|-inset|inset-x|-inset-x|inset-y|-inset-y|start|-start|end|-end|top|-top|right|-right|bottom|-bottom|left|-left|z|-z|order|-order|col|-col|col-span|col-start|-col-start|col-end|-col-end|row|-row|row-span|row-start|-row-start|row-end|-row-end|m|-m|mx|-mx|my|-my|ms|-ms|me|-me|mt|-mt|mr|-mr|mb|-mb|ml|-ml|p|px|py|ps|pe|pt|pr|pb|pl|line-clamp|aspect|size|w|h|min-w|min-h|max-w|max-h|max-w-screen|@container|flex|shrink|grow|flex-shrink|flex-grow|basis|border-spacing|border-spacing-x|border-spacing-y|columns|auto-cols|auto-rows|grid-cols|grid-rows|gap|gap-x|gap-y|space-x|-space-x|space-y|-space-y|")
+
+// ---- Layout Static Utility Compilation ----
+
+private fun insetPropFor(p: &String): String? {
+  if (p == "inset") { return "inset" }
+  if (p == "inset-x") { return "inset-inline" }
+  if (p == "inset-y") { return "inset-block" }
+  if (p == "start") { return "inset-inline-start" }
+  if (p == "end") { return "inset-inline-end" }
+  if (p == "top") { return "top" }
+  if (p == "right") { return "right" }
+  if (p == "bottom") { return "bottom" }
+  if (p == "left") { return "left" }
+  null
+}
+
+private fun marginPropFor(p: &String): String? {
+  if (p == "m") { return "margin" }
+  if (p == "mx") { return "margin-inline" }
+  if (p == "my") { return "margin-block" }
+  if (p == "ms") { return "margin-inline-start" }
+  if (p == "me") { return "margin-inline-end" }
+  if (p == "mt") { return "margin-top" }
+  if (p == "mr") { return "margin-right" }
+  if (p == "mb") { return "margin-bottom" }
+  if (p == "ml") { return "margin-left" }
+  null
+}
+
+private fun paddingPropFor(p: &String): String? {
+  if (p == "p") { return "padding" }
+  if (p == "px") { return "padding-inline" }
+  if (p == "py") { return "padding-block" }
+  if (p == "ps") { return "padding-inline-start" }
+  if (p == "pe") { return "padding-inline-end" }
+  if (p == "pt") { return "padding-top" }
+  if (p == "pr") { return "padding-right" }
+  if (p == "pb") { return "padding-bottom" }
+  if (p == "pl") { return "padding-left" }
+  null
+}
+
+private fun emitBorderSpacing(arena: &mut AstArena, axis: &String, v: String): Buf<U64> {
+  var out = Buf<U64>()
+  var props = Buf<U64>()
+  props.push(arena.addPropertyAtRule("--tw-border-spacing-x", "0", "<length>"))
+  props.push(arena.addPropertyAtRule("--tw-border-spacing-y", "0", "<length>"))
+  out.push(arena.addAtRoot(props))
+  if (axis == "both") {
+    out.push(arena.addDecl("--tw-border-spacing-x", v.share(), false))
+    out.push(arena.addDecl("--tw-border-spacing-y", v, false))
+  } else if (axis == "x") {
+    out.push(arena.addDecl("--tw-border-spacing-x", v, false))
+  } else {
+    out.push(arena.addDecl("--tw-border-spacing-y", v, false))
+  }
+  out.push(arena.addDecl("border-spacing", "var(--tw-border-spacing-x) var(--tw-border-spacing-y)", false))
+  out
+}
+
+private fun emitSpaceUtility(arena: &mut AstArena, isY: Bool, v: String): Buf<U64> {
+  var out = Buf<U64>()
+  val varName = if (isY) { "--tw-space-y-reverse" } else { "--tw-space-x-reverse" }
+  val sortProp = if (isY) { "column-gap" } else { "row-gap" }
+  val startProp = if (isY) { "margin-block-start" } else { "margin-inline-start" }
+  val endProp = if (isY) { "margin-block-end" } else { "margin-inline-end" }
+  var inner = Buf<U64>()
+  inner.push(arena.addAtRootProperty(varName.share(), "0", null))
+  inner.push(arena.addDecl("--tw-sort", sortProp, false))
+  inner.push(arena.addDecl(varName.share(), "0", false))
+  inner.push(arena.addDecl(startProp, "calc(${v} * var(${varName}))", false))
+  inner.push(arena.addDecl(endProp, "calc(${v} * calc(1 - var(${varName})))", false))
+  out.push(arena.addRule(":where(& > :not(:last-child))", inner))
+  out
+}
+
+private fun sizingValFor(sfx: &String): String? {
+  if (sfx == "full") { return "100%" }
+  if (sfx == "svw") { return "100svw" }
+  if (sfx == "lvw") { return "100lvw" }
+  if (sfx == "dvw") { return "100dvw" }
+  if (sfx == "svh") { return "100svh" }
+  if (sfx == "lvh") { return "100lvh" }
+  if (sfx == "dvh") { return "100dvh" }
+  if (sfx == "min") { return "min-content" }
+  if (sfx == "max") { return "max-content" }
+  if (sfx == "fit") { return "fit-content" }
+  if (sfx == "px") { return "1px" }
+  null
+}
+
+fun compileLayoutStatic(s: &String, theme: &Theme, arena: &mut AstArena): Buf<U64>? {
+  if (s == "sr-only") {
+    var out = Buf<U64>()
+    out.push(arena.addDecl("position", "absolute", false))
+    out.push(arena.addDecl("width", "1px", false))
+    out.push(arena.addDecl("height", "1px", false))
+    out.push(arena.addDecl("padding", "0", false))
+    out.push(arena.addDecl("margin", "-1px", false))
+    out.push(arena.addDecl("overflow", "hidden", false))
+    out.push(arena.addDecl("clip-path", "inset(50%)", false))
+    out.push(arena.addDecl("white-space", "nowrap", false))
+    out.push(arena.addDecl("border-width", "0", false))
+    return out
+  }
+  if (s == "not-sr-only") {
+    var out = Buf<U64>()
+    out.push(arena.addDecl("position", "static", false))
+    out.push(arena.addDecl("width", "auto", false))
+    out.push(arena.addDecl("height", "auto", false))
+    out.push(arena.addDecl("padding", "0", false))
+    out.push(arena.addDecl("margin", "0", false))
+    out.push(arena.addDecl("overflow", "visible", false))
+    out.push(arena.addDecl("clip-path", "none", false))
+    out.push(arena.addDecl("white-space", "normal", false))
+    return out
+  }
+  if (s == "pointer-events-none") { return decl1(arena, "pointer-events", "none") }
+  if (s == "pointer-events-auto") { return decl1(arena, "pointer-events", "auto") }
+  if (s == "visible") { return decl1(arena, "visibility", "visible") }
+  if (s == "invisible") { return decl1(arena, "visibility", "hidden") }
+  if (s == "collapse") { return decl1(arena, "visibility", "collapse") }
+  if (s == "static" || s == "fixed" || s == "absolute" || s == "relative" || s == "sticky") {
+    return decl1(arena, "position", s.share())
+  }
+  if (s == "isolate") { return decl1(arena, "isolation", "isolate") }
+  if (s == "isolation-auto") { return decl1(arena, "isolation", "auto") }
+  if (s == "order-none") { return decl1(arena, "order", "0") }
+
+  // Inset static
+  val neg = strStartsWith(s, "-")
+  val noNeg = if (neg) { strSlice(s, 1u64, s.len) } else { s.share() }
+  val lastDash = strRfindByte(noNeg, 45u8, noNeg.len)
+  if (lastDash != null) {
+    val ld = lastDash
+    val pfx = strSlice(noNeg, 0u64, ld)
+    val sfx = strSlice(noNeg, ld + 1u64, noNeg.len)
+    val ip = insetPropFor(pfx)
+    if (ip != null) {
+      if (!neg && sfx == "auto") { return decl1(arena, ip, "auto") }
+      if (sfx == "full") { return decl1(arena, ip, if (neg) { "-100%" } else { "100%" }) }
+      if (sfx == "px") { return decl1(arena, ip, if (neg) { "-1px" } else { "1px" }) }
+    }
+    val mp = marginPropFor(pfx)
+    if (mp != null) {
+      if (!neg && sfx == "auto") { return decl1(arena, mp, "auto") }
+      if (sfx == "px") { return decl1(arena, mp, if (neg) { "-1px" } else { "1px" }) }
+    }
+    if (!neg) {
+      val pp = paddingPropFor(pfx)
+      if (pp != null && sfx == "px") { return decl1(arena, pp, "1px") }
+    }
+  }
+
+  // Float & clear
+  if (s == "float-start") { return decl1(arena, "float", "inline-start") }
+  if (s == "float-end") { return decl1(arena, "float", "inline-end") }
+  if (s == "float-right") { return decl1(arena, "float", "right") }
+  if (s == "float-left") { return decl1(arena, "float", "left") }
+  if (s == "float-none") { return decl1(arena, "float", "none") }
+  if (s == "clear-start") { return decl1(arena, "clear", "inline-start") }
+  if (s == "clear-end") { return decl1(arena, "clear", "inline-end") }
+  if (s == "clear-right") { return decl1(arena, "clear", "right") }
+  if (s == "clear-left") { return decl1(arena, "clear", "left") }
+  if (s == "clear-both") { return decl1(arena, "clear", "both") }
+  if (s == "clear-none") { return decl1(arena, "clear", "none") }
+
+  // Box sizing & display
+  if (s == "box-border") { return decl1(arena, "box-sizing", "border-box") }
+  if (s == "box-content") { return decl1(arena, "box-sizing", "content-box") }
+  if (s == "hidden") { return decl1(arena, "display", "none") }
+  if (s == "block" || s == "inline-block" || s == "inline" || s == "inline-flex" ||
+      s == "table" || s == "inline-table" || s == "table-caption" || s == "table-cell" ||
+      s == "table-column" || s == "table-column-group" || s == "table-footer-group" ||
+      s == "table-header-group" || s == "table-row-group" || s == "table-row" ||
+      s == "flow-root" || s == "flex" || s == "grid" || s == "inline-grid" ||
+      s == "contents" || s == "list-item") {
+    return decl1(arena, "display", s.share())
+  }
+  if (s == "field-sizing-content") { return decl1(arena, "field-sizing", "content") }
+  if (s == "field-sizing-fixed") { return decl1(arena, "field-sizing", "fixed") }
+
+  // Container static component (responsive breakpoints sorted ascending!)
+  if (s == "container") {
+    var out = Buf<U64>()
+    out.push(arena.addDecl("--tw-sort", "--tw-container-component", false))
+    out.push(arena.addDecl("width", "100%", false))
+    val bps = theme.namespaceEntries("--breakpoint")
+    var vals = Buf<String>()
+    for (i in 0u64 until bps.len) { vals.push(bps[i].value.share()) }
+    // Insertion sort ascending using compareBreakpointValues
+    for (i in 1u64 until vals.len) {
+      val cur = vals[i].share()
+      var j = i
+      while (j > 0u64 && compareBreakpointValues(vals[j - 1u64], cur, false) > 0i32) decreases (j) {
+        val prev = vals[j - 1u64].share()
+        vals[j] = prev
+        j = j - 1u64
+      }
+      vals[j] = cur
+    }
+    for (i in 0u64 until vals.len) {
+      val v = vals[i].share()
+      var body = Buf<U64>()
+      body.push(arena.addDecl("max-width", v.share(), false))
+      out.push(arena.addAtRule("@media", "(width >= ${v})", body))
+    }
+    return out
+  }
+
+  // Sizing statics
+  if (s == "size-auto") { return decl3(arena, "--tw-sort", "size", "width", "auto", "height", "auto") }
+  if (s == "w-auto") { return decl1(arena, "width", "auto") }
+  if (s == "h-auto") { return decl1(arena, "height", "auto") }
+  if (s == "min-w-auto") { return decl1(arena, "min-width", "auto") }
+  if (s == "min-h-auto") { return decl1(arena, "min-height", "auto") }
+  if (s == "h-lh") { return decl1(arena, "height", "1lh") }
+  if (s == "min-h-lh") { return decl1(arena, "min-height", "1lh") }
+  if (s == "max-h-lh") { return decl1(arena, "max-height", "1lh") }
+  if (s == "w-screen") { return decl1(arena, "width", "100vw") }
+  if (s == "min-w-screen") { return decl1(arena, "min-width", "100vw") }
+  if (s == "max-w-screen") { return decl1(arena, "max-width", "100vw") }
+  if (s == "h-screen") { return decl1(arena, "height", "100vh") }
+  if (s == "min-h-screen") { return decl1(arena, "min-height", "100vh") }
+  if (s == "max-h-screen") { return decl1(arena, "max-height", "100vh") }
+  if (s == "max-w-none") { return decl1(arena, "max-width", "none") }
+  if (s == "max-h-none") { return decl1(arena, "max-height", "none") }
+  if (!neg && lastDash != null) {
+    val ld = lastDash
+    val pfx = strSlice(s, 0u64, ld)
+    val sfx = strSlice(s, ld + 1u64, s.len)
+    val sv = sizingValFor(sfx)
+    if (sv != null) {
+      if (pfx == "size") { return decl3(arena, "--tw-sort", "size", "width", sv.share(), "height", sv) }
+      if (pfx == "w") { return decl1(arena, "width", sv) }
+      if (pfx == "h") { return decl1(arena, "height", sv) }
+      if (pfx == "min-w") { return decl1(arena, "min-width", sv) }
+      if (pfx == "min-h") { return decl1(arena, "min-height", sv) }
+      if (pfx == "max-w") { return decl1(arena, "max-width", sv) }
+      if (pfx == "max-h") { return decl1(arena, "max-height", sv) }
+    }
+  }
+
+  // Flex, basis, table, border-spacing
+  if (s == "flex-auto") { return decl1(arena, "flex", "auto") }
+  if (s == "flex-initial") { return decl1(arena, "flex", "0 auto") }
+  if (s == "flex-none") { return decl1(arena, "flex", "none") }
+  if (s == "basis-auto") { return decl1(arena, "flex-basis", "auto") }
+  if (s == "basis-full") { return decl1(arena, "flex-basis", "100%") }
+  if (s == "basis-px") { return decl1(arena, "flex-basis", "1px") }
+  if (s == "table-auto") { return decl1(arena, "table-layout", "auto") }
+  if (s == "table-fixed") { return decl1(arena, "table-layout", "fixed") }
+  if (s == "caption-top") { return decl1(arena, "caption-side", "top") }
+  if (s == "caption-bottom") { return decl1(arena, "caption-side", "bottom") }
+  if (s == "border-collapse") { return decl1(arena, "border-collapse", "collapse") }
+  if (s == "border-separate") { return decl1(arena, "border-collapse", "separate") }
+  if (s == "border-spacing-px") { return emitBorderSpacing(arena, "both", "1px") }
+  if (s == "border-spacing-x-px") { return emitBorderSpacing(arena, "x", "1px") }
+  if (s == "border-spacing-y-px") { return emitBorderSpacing(arena, "y", "1px") }
+
+  // Break before/inside/after
+  if (strStartsWith(s, "break-before-")) { return decl1(arena, "break-before", strSlice(s, 13u64, s.len)) }
+  if (strStartsWith(s, "break-inside-")) { return decl1(arena, "break-inside", strSlice(s, 13u64, s.len)) }
+  if (strStartsWith(s, "break-after-")) { return decl1(arena, "break-after", strSlice(s, 12u64, s.len)) }
+
+  // Grid flow & flex direction/wrap
+  if (s == "grid-flow-row") { return decl1(arena, "grid-auto-flow", "row") }
+  if (s == "grid-flow-col") { return decl1(arena, "grid-auto-flow", "column") }
+  if (s == "grid-flow-dense") { return decl1(arena, "grid-auto-flow", "dense") }
+  if (s == "grid-flow-row-dense") { return decl1(arena, "grid-auto-flow", "row dense") }
+  if (s == "grid-flow-col-dense") { return decl1(arena, "grid-auto-flow", "column dense") }
+  if (s == "flex-row") { return decl1(arena, "flex-direction", "row") }
+  if (s == "flex-row-reverse") { return decl1(arena, "flex-direction", "row-reverse") }
+  if (s == "flex-col") { return decl1(arena, "flex-direction", "column") }
+  if (s == "flex-col-reverse") { return decl1(arena, "flex-direction", "column-reverse") }
+  if (s == "flex-wrap") { return decl1(arena, "flex-wrap", "wrap") }
+  if (s == "flex-nowrap") { return decl1(arena, "flex-wrap", "nowrap") }
+  if (s == "flex-wrap-reverse") { return decl1(arena, "flex-wrap", "wrap-reverse") }
+
+  // Alignment
+  if (s == "place-content-center") { return decl1(arena, "place-content", "center") }
+  if (s == "place-content-start") { return decl1(arena, "place-content", "start") }
+  if (s == "place-content-end") { return decl1(arena, "place-content", "end") }
+  if (s == "place-content-center-safe") { return decl1(arena, "place-content", "safe center") }
+  if (s == "place-content-end-safe") { return decl1(arena, "place-content", "safe end") }
+  if (s == "place-content-between") { return decl1(arena, "place-content", "space-between") }
+  if (s == "place-content-around") { return decl1(arena, "place-content", "space-around") }
+  if (s == "place-content-evenly") { return decl1(arena, "place-content", "space-evenly") }
+  if (s == "place-content-baseline") { return decl1(arena, "place-content", "baseline") }
+  if (s == "place-content-stretch") { return decl1(arena, "place-content", "stretch") }
+
+  if (s == "place-items-center") { return decl1(arena, "place-items", "center") }
+  if (s == "place-items-start") { return decl1(arena, "place-items", "start") }
+  if (s == "place-items-end") { return decl1(arena, "place-items", "end") }
+  if (s == "place-items-center-safe") { return decl1(arena, "place-items", "safe center") }
+  if (s == "place-items-end-safe") { return decl1(arena, "place-items", "safe end") }
+  if (s == "place-items-baseline") { return decl1(arena, "place-items", "baseline") }
+  if (s == "place-items-stretch") { return decl1(arena, "place-items", "stretch") }
+
+  if (s == "content-normal") { return decl1(arena, "align-content", "normal") }
+  if (s == "content-center") { return decl1(arena, "align-content", "center") }
+  if (s == "content-start") { return decl1(arena, "align-content", "flex-start") }
+  if (s == "content-end") { return decl1(arena, "align-content", "flex-end") }
+  if (s == "content-center-safe") { return decl1(arena, "align-content", "safe center") }
+  if (s == "content-end-safe") { return decl1(arena, "align-content", "safe flex-end") }
+  if (s == "content-between") { return decl1(arena, "align-content", "space-between") }
+  if (s == "content-around") { return decl1(arena, "align-content", "space-around") }
+  if (s == "content-evenly") { return decl1(arena, "align-content", "space-evenly") }
+  if (s == "content-baseline") { return decl1(arena, "align-content", "baseline") }
+  if (s == "content-stretch") { return decl1(arena, "align-content", "stretch") }
+
+  if (s == "items-center") { return decl1(arena, "align-items", "center") }
+  if (s == "items-start") { return decl1(arena, "align-items", "flex-start") }
+  if (s == "items-end") { return decl1(arena, "align-items", "flex-end") }
+  if (s == "items-center-safe") { return decl1(arena, "align-items", "safe center") }
+  if (s == "items-end-safe") { return decl1(arena, "align-items", "safe flex-end") }
+  if (s == "items-baseline") { return decl1(arena, "align-items", "baseline") }
+  if (s == "items-baseline-last") { return decl1(arena, "align-items", "last baseline") }
+  if (s == "items-stretch") { return decl1(arena, "align-items", "stretch") }
+
+  if (s == "justify-normal") { return decl1(arena, "justify-content", "normal") }
+  if (s == "justify-center") { return decl1(arena, "justify-content", "center") }
+  if (s == "justify-start") { return decl1(arena, "justify-content", "flex-start") }
+  if (s == "justify-end") { return decl1(arena, "justify-content", "flex-end") }
+  if (s == "justify-center-safe") { return decl1(arena, "justify-content", "safe center") }
+  if (s == "justify-end-safe") { return decl1(arena, "justify-content", "safe flex-end") }
+  if (s == "justify-between") { return decl1(arena, "justify-content", "space-between") }
+  if (s == "justify-around") { return decl1(arena, "justify-content", "space-around") }
+  if (s == "justify-evenly") { return decl1(arena, "justify-content", "space-evenly") }
+  if (s == "justify-baseline") { return decl1(arena, "justify-content", "baseline") }
+  if (s == "justify-stretch") { return decl1(arena, "justify-content", "stretch") }
+
+  if (s == "justify-items-normal") { return decl1(arena, "justify-items", "normal") }
+  if (s == "justify-items-center") { return decl1(arena, "justify-items", "center") }
+  if (s == "justify-items-start") { return decl1(arena, "justify-items", "start") }
+  if (s == "justify-items-end") { return decl1(arena, "justify-items", "end") }
+  if (s == "justify-items-center-safe") { return decl1(arena, "justify-items", "safe center") }
+  if (s == "justify-items-end-safe") { return decl1(arena, "justify-items", "safe end") }
+  if (s == "justify-items-stretch") { return decl1(arena, "justify-items", "stretch") }
+
+  if (s == "place-self-auto") { return decl1(arena, "place-self", "auto") }
+  if (s == "place-self-start") { return decl1(arena, "place-self", "start") }
+  if (s == "place-self-end") { return decl1(arena, "place-self", "end") }
+  if (s == "place-self-center") { return decl1(arena, "place-self", "center") }
+  if (s == "place-self-end-safe") { return decl1(arena, "place-self", "safe end") }
+  if (s == "place-self-center-safe") { return decl1(arena, "place-self", "safe center") }
+  if (s == "place-self-stretch") { return decl1(arena, "place-self", "stretch") }
+
+  if (s == "self-auto") { return decl1(arena, "align-self", "auto") }
+  if (s == "self-start") { return decl1(arena, "align-self", "flex-start") }
+  if (s == "self-end") { return decl1(arena, "align-self", "flex-end") }
+  if (s == "self-center") { return decl1(arena, "align-self", "center") }
+  if (s == "self-end-safe") { return decl1(arena, "align-self", "safe flex-end") }
+  if (s == "self-center-safe") { return decl1(arena, "align-self", "safe center") }
+  if (s == "self-stretch") { return decl1(arena, "align-self", "stretch") }
+  if (s == "self-baseline") { return decl1(arena, "align-self", "baseline") }
+  if (s == "self-baseline-last") { return decl1(arena, "align-self", "last baseline") }
+
+  if (s == "justify-self-auto") { return decl1(arena, "justify-self", "auto") }
+  if (s == "justify-self-start") { return decl1(arena, "justify-self", "start") }
+  if (s == "justify-self-end") { return decl1(arena, "justify-self", "end") }
+  if (s == "justify-self-center") { return decl1(arena, "justify-self", "center") }
+  if (s == "justify-self-end-safe") { return decl1(arena, "justify-self", "safe end") }
+  if (s == "justify-self-center-safe") { return decl1(arena, "justify-self", "safe center") }
+  if (s == "justify-self-stretch") { return decl1(arena, "justify-self", "stretch") }
+
+  // Gap & Space statics
+  if (s == "gap-px") { return decl1(arena, "gap", "1px") }
+  if (s == "gap-x-px") { return decl1(arena, "column-gap", "1px") }
+  if (s == "gap-y-px") { return decl1(arena, "row-gap", "1px") }
+  if (s == "space-x-px") { return emitSpaceUtility(arena, false, "1px") }
+  if (s == "-space-x-px") { return emitSpaceUtility(arena, false, "-1px") }
+  if (s == "space-y-px") { return emitSpaceUtility(arena, true, "1px") }
+  if (s == "-space-y-px") { return emitSpaceUtility(arena, true, "-1px") }
+  if (s == "space-x-reverse") {
+    var inner = Buf<U64>()
+    inner.push(arena.addAtRootProperty("--tw-space-x-reverse", "0", null))
+    inner.push(arena.addDecl("--tw-space-x-reverse", "1", false))
+    var out = Buf<U64>()
+    out.push(arena.addRule(":where(& > :not(:last-child))", inner))
+    return out
+  }
+  if (s == "space-y-reverse") {
+    var inner = Buf<U64>()
+    inner.push(arena.addAtRootProperty("--tw-space-y-reverse", "0", null))
+    inner.push(arena.addDecl("--tw-space-y-reverse", "1", false))
+    var out = Buf<U64>()
+    out.push(arena.addRule(":where(& > :not(:last-child))", inner))
+    return out
+  }
+
+  // Overflow, overscroll, scroll-behavior
+  if (strStartsWith(s, "overflow-x-")) { return decl1(arena, "overflow-x", strSlice(s, 11u64, s.len)) }
+  if (strStartsWith(s, "overflow-y-")) { return decl1(arena, "overflow-y", strSlice(s, 11u64, s.len)) }
+  if (strStartsWith(s, "overflow-")) { return decl1(arena, "overflow", strSlice(s, 9u64, s.len)) }
+  if (strStartsWith(s, "overscroll-x-")) { return decl1(arena, "overscroll-behavior-x", strSlice(s, 13u64, s.len)) }
+  if (strStartsWith(s, "overscroll-y-")) { return decl1(arena, "overscroll-behavior-y", strSlice(s, 13u64, s.len)) }
+  if (strStartsWith(s, "overscroll-")) { return decl1(arena, "overscroll-behavior", strSlice(s, 11u64, s.len)) }
+  if (s == "scroll-auto") { return decl1(arena, "scroll-behavior", "auto") }
+  if (s == "scroll-smooth") { return decl1(arena, "scroll-behavior", "smooth") }
+
+  null
+}
+
+// ---- Layout Functional Utility Compilation ----
+
+fun compileLayoutFunctional(cand: &Candidate, theme: &Theme, arena: &mut AstArena): Buf<U64>? {
+  val root = cand.root.share()
+  val neg = strStartsWith(root, "-")
+  val base = if (neg) { strSlice(root, 1u64, root.len) } else { root.share() }
+  val cv = cand.value.share()
+  val mod = cand.modifier.share()
+
+  // Inset family (neg, fractions)
+  val ip = insetPropFor(base)
+  if (ip != null) {
+    val v = resolveSpacingValue(cv, mod, theme, neg, true, "--inset", "--spacing", "") ?: return null
+    return decl1(arena, ip, v)
+  }
+
+  // Margin family (neg)
+  val mp = marginPropFor(base)
+  if (mp != null) {
+    val v = resolveSpacingValue(cv, mod, theme, neg, false, "--margin", "--spacing", "") ?: return null
+    return decl1(arena, mp, v)
+  }
+
+  // Padding family (non-neg)
+  if (!neg) {
+    val pp = paddingPropFor(base)
+    if (pp != null) {
+      val v = resolveSpacingValue(cv, mod, theme, false, false, "--padding", "--spacing", "") ?: return null
+      return decl1(arena, pp, v)
+    }
+  }
+
+  // Z-index (neg)
+  if (base == "z") {
+    if (mod.kind != ModKind.None || cv.kind == CandValKind.None) { return null }
+    if (cv.kind == CandValKind.Arbitrary) { return decl1(arena, "z-index", negateExpr(cv.value, neg)) }
+    val th = theme.resolveOne(cv.value.share(), "--z-index")
+    if (th != null) { return decl1(arena, "z-index", negateExpr(th, neg)) }
+    if (isNonNegInt(cv.value)) { return decl1(arena, "z-index", negateExpr(cv.value, neg)) }
+    if (!neg && cv.value == "auto") { return decl1(arena, "z-index", "auto") }
+    return null
+  }
+
+  // Order (neg)
+  if (base == "order") {
+    if (mod.kind != ModKind.None || cv.kind == CandValKind.None) { return null }
+    if (cv.kind == CandValKind.Arbitrary) { return decl1(arena, "order", negateExpr(cv.value, neg)) }
+    val th = theme.resolveOne(cv.value.share(), "--order")
+    if (th != null) { return decl1(arena, "order", negateExpr(th, neg)) }
+    if (isNonNegInt(cv.value)) { return decl1(arena, "order", negateExpr(cv.value, neg)) }
+    if (!neg && cv.value == "first") { return decl1(arena, "order", "-9999") }
+    if (!neg && cv.value == "last") { return decl1(arena, "order", "9999") }
+    return null
+  }
+
+  // Grid col / row placement
+  if (base == "col" || base == "row" || base == "col-start" || base == "col-end" || base == "row-start" || base == "row-end") {
+    if (mod.kind != ModKind.None || cv.kind == CandValKind.None) { return null }
+    val cssProp =
+      if (base == "col") { "grid-column" }
+      else if (base == "row") { "grid-row" }
+      else if (base == "col-start") { "grid-column-start" }
+      else if (base == "col-end") { "grid-column-end" }
+      else if (base == "row-start") { "grid-row-start" }
+      else { "grid-row-end" }
+    val ns = "--${cssProp}"
+    if (cv.kind == CandValKind.Arbitrary) { return decl1(arena, cssProp, negateExpr(cv.value, neg)) }
+    val th = theme.resolveOne(cv.value.share(), ns)
+    if (th != null) { return decl1(arena, cssProp, negateExpr(th, neg)) }
+    if (isNonNegInt(cv.value)) { return decl1(arena, cssProp, negateExpr(cv.value, neg)) }
+    if (!neg && cv.value == "auto") { return decl1(arena, cssProp, "auto") }
+    return null
+  }
+  if (!neg && (base == "col-span" || base == "row-span")) {
+    if (mod.kind != ModKind.None || cv.kind == CandValKind.None) { return null }
+    val cssProp = if (base == "col-span") { "grid-column" } else { "grid-row" }
+    if (cv.kind == CandValKind.Arbitrary) { return decl1(arena, cssProp, "span ${cv.value} / span ${cv.value}") }
+    if (cv.value == "full") { return decl1(arena, cssProp, "1 / -1") }
+    if (isNonNegInt(cv.value)) { return decl1(arena, cssProp, "span ${cv.value} / span ${cv.value}") }
+    return null
+  }
+
+  // Line clamp
+  if (!neg && base == "line-clamp") {
+    if (mod.kind != ModKind.None || cv.kind == CandValKind.None) { return null }
+    if (cv.kind == CandValKind.Named && cv.value == "none") {
+      return decl4(arena, "overflow", "visible", "display", "block", "-webkit-box-orient", "horizontal", "-webkit-line-clamp", "unset")
+    }
+    val v = if (cv.kind == CandValKind.Arbitrary) { cv.value.share() }
+      else {
+        theme.resolveOne(cv.value.share(), "--line-clamp")
+          ?: (if (isNonNegInt(cv.value)) { cv.value.share() } else { return null })
+      }
+    return decl4(arena, "overflow", "hidden", "display", "-webkit-box", "-webkit-box-orient", "vertical", "-webkit-line-clamp", v)
+  }
+
+  // Aspect ratio
+  if (!neg && base == "aspect") {
+    if (cv.kind == CandValKind.None) { return null }
+    if (cv.kind == CandValKind.Arbitrary) {
+      if (mod.kind != ModKind.None) { return null }
+      return decl1(arena, "aspect-ratio", cv.value.share())
+    }
+    val lookup = if (cv.fraction.len > 0u64) { cv.fraction.share() } else { cv.value.share() }
+    val th = theme.resolveOne(lookup, "--aspect")
+    if (th != null) { return decl1(arena, "aspect-ratio", th) }
+    if (cv.fraction.len > 0u64) {
+      val slash = strFindByte(cv.fraction, 47u8, 0u64)
+      if (slash != null) {
+        val a = strSlice(cv.fraction, 0u64, slash)
+        val b = strSlice(cv.fraction, slash + 1u64, cv.fraction.len)
+        if (isNonNegInt(a) && isNonNegInt(b)) { return decl1(arena, "aspect-ratio", cv.fraction.share()) }
+      }
+      return null
+    }
+    if (mod.kind != ModKind.None) { return null }
+    if (cv.value == "auto") { return decl1(arena, "aspect-ratio", "auto") }
+    if (cv.value == "square") { return decl1(arena, "aspect-ratio", "1 / 1") }
+    return null
+  }
+
+  // Sizing family: size, w, min-w, max-w, h, min-h, max-h, max-w-screen
+  if (!neg && base == "size") {
+    val v = resolveSpacingValue(cv, mod, theme, false, true, "--size", "--spacing", "") ?: return null
+    return decl3(arena, "--tw-sort", "size", "width", v.share(), "height", v)
+  }
+  if (!neg && base == "w") {
+    val v = resolveSpacingValue(cv, mod, theme, false, true, "--width", "--spacing", "--container") ?: return null
+    return decl1(arena, "width", v)
+  }
+  if (!neg && base == "min-w") {
+    val v = resolveSpacingValue(cv, mod, theme, false, true, "--min-width", "--spacing", "--container") ?: return null
+    return decl1(arena, "min-width", v)
+  }
+  if (!neg && base == "max-w") {
+    val v = resolveSpacingValue(cv, mod, theme, false, true, "--max-width", "--spacing", "--container") ?: return null
+    return decl1(arena, "max-width", v)
+  }
+  if (!neg && base == "max-w-screen") {
+    if (mod.kind != ModKind.None || cv.kind != CandValKind.Named) { return null }
+    val v = theme.resolveOne(cv.value.share(), "--breakpoint") ?: return null
+    return decl1(arena, "max-width", v)
+  }
+  if (!neg && base == "h") {
+    val v = resolveSpacingValue(cv, mod, theme, false, true, "--height", "--spacing", "") ?: return null
+    return decl1(arena, "height", v)
+  }
+  if (!neg && base == "min-h") {
+    val v = resolveSpacingValue(cv, mod, theme, false, true, "--min-height", "--height", "--spacing") ?: return null
+    return decl1(arena, "min-height", v)
+  }
+  if (!neg && base == "max-h") {
+    val v = resolveSpacingValue(cv, mod, theme, false, true, "--max-height", "--height", "--spacing") ?: return null
+    return decl1(arena, "max-height", v)
+  }
+
+  // @container
+  if (!neg && base == "@container") {
+    val ct = if (cv.kind == CandValKind.None) { "inline-size" }
+      else if (cv.kind == CandValKind.Named && cv.value == "normal") { "normal" }
+      else if (cv.kind == CandValKind.Arbitrary) { cv.value.share() }
+      else { return null }
+    var out = Buf<U64>()
+    out.push(arena.addDecl("container-type", ct, false))
+    if (mod.kind != ModKind.None) {
+      out.push(arena.addDecl("container-name", mod.value.share(), false))
+    }
+    return out
+  }
+
+  // Flex functional, shrink, grow, basis
+  if (!neg && base == "flex") {
+    if (cv.kind == CandValKind.None) { return null }
+    if (cv.kind == CandValKind.Arbitrary) {
+      if (mod.kind != ModKind.None) { return null }
+      return decl1(arena, "flex", cv.value.share())
+    }
+    if (cv.fraction.len > 0u64) {
+      val frac = resolveFractionCalc(cv.fraction) ?: return null
+      return decl1(arena, "flex", frac)
+    }
+    if (mod.kind != ModKind.None) { return null }
+    if (isNonNegInt(cv.value)) { return decl1(arena, "flex", cv.value.share()) }
+    return null
+  }
+  if (!neg && (base == "shrink" || base == "flex-shrink" || base == "grow" || base == "flex-grow")) {
+    if (mod.kind != ModKind.None) { return null }
+    val prop = if (base == "shrink" || base == "flex-shrink") { "flex-shrink" } else { "flex-grow" }
+    if (cv.kind == CandValKind.None) { return decl1(arena, prop, "1") }
+    if (cv.kind == CandValKind.Arbitrary) { return decl1(arena, prop, cv.value.share()) }
+    if (isNonNegInt(cv.value)) { return decl1(arena, prop, cv.value.share()) }
+    return null
+  }
+  if (!neg && base == "basis") {
+    val v = resolveSpacingValue(cv, mod, theme, false, true, "--flex-basis", "--spacing", "--container") ?: return null
+    return decl1(arena, "flex-basis", v)
+  }
+
+  // Border spacing
+  if (!neg && (base == "border-spacing" || base == "border-spacing-x" || base == "border-spacing-y")) {
+    val v = resolveSpacingValue(cv, mod, theme, false, false, "--border-spacing", "--spacing", "") ?: return null
+    val axis = if (base == "border-spacing") { "both" } else if (base == "border-spacing-x") { "x" } else { "y" }
+    return emitBorderSpacing(arena, axis, v)
+  }
+
+  // Columns
+  if (!neg && base == "columns") {
+    if (mod.kind != ModKind.None || cv.kind == CandValKind.None) { return null }
+    if (cv.kind == CandValKind.Arbitrary) { return decl1(arena, "columns", cv.value.share()) }
+    val th = theme.resolveTwo(cv.value.share(), "--columns", "--container")
+    if (th != null) { return decl1(arena, "columns", th) }
+    if (isNonNegInt(cv.value)) { return decl1(arena, "columns", cv.value.share()) }
+    if (cv.value == "auto") { return decl1(arena, "columns", "auto") }
+    return null
+  }
+
+  // Grid auto-cols / auto-rows
+  if (!neg && (base == "auto-cols" || base == "auto-rows")) {
+    if (mod.kind != ModKind.None || cv.kind == CandValKind.None) { return null }
+    val prop = if (base == "auto-cols") { "grid-auto-columns" } else { "grid-auto-rows" }
+    if (cv.kind == CandValKind.Arbitrary) { return decl1(arena, prop, cv.value.share()) }
+    val th = theme.resolveOne(cv.value.share(), "--${prop}")
+    if (th != null) { return decl1(arena, prop, th) }
+    if (cv.value == "auto") { return decl1(arena, prop, "auto") }
+    if (cv.value == "min") { return decl1(arena, prop, "min-content") }
+    if (cv.value == "max") { return decl1(arena, prop, "max-content") }
+    if (cv.value == "fr") { return decl1(arena, prop, "minmax(0, 1fr)") }
+    return null
+  }
+
+  // Grid template cols / rows
+  if (!neg && (base == "grid-cols" || base == "grid-rows")) {
+    if (mod.kind != ModKind.None || cv.kind == CandValKind.None) { return null }
+    val prop = if (base == "grid-cols") { "grid-template-columns" } else { "grid-template-rows" }
+    if (cv.kind == CandValKind.Arbitrary) { return decl1(arena, prop, cv.value.share()) }
+    val th = theme.resolveOne(cv.value.share(), "--${prop}")
+    if (th != null) { return decl1(arena, prop, th) }
+    if (isPosInt(cv.value)) { return decl1(arena, prop, "repeat(${cv.value}, minmax(0, 1fr))") }
+    if (cv.value == "none") { return decl1(arena, prop, "none") }
+    if (cv.value == "subgrid") { return decl1(arena, prop, "subgrid") }
+    return null
+  }
+
+  // Gap
+  if (!neg && (base == "gap" || base == "gap-x" || base == "gap-y")) {
+    val v = resolveSpacingValue(cv, mod, theme, false, false, "--gap", "--spacing", "") ?: return null
+    val prop = if (base == "gap") { "gap" } else if (base == "gap-x") { "column-gap" } else { "row-gap" }
+    return decl1(arena, prop, v)
+  }
+
+  // Space-x / Space-y (neg)
+  if (base == "space-x" || base == "space-y") {
+    val v = resolveSpacingValue(cv, mod, theme, neg, false, "--spacing", "", "") ?: return null
+    return emitSpaceUtility(arena, base == "space-y", v)
+  }
+
+  null
+}

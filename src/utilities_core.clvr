@@ -1,0 +1,266 @@
+package tailwindcss
+
+// Core shared helpers for Tailwind CSS v4.1.18 utilities:
+// - Opacity / color-mix / relative oklab color helpers
+// - Spacing & fraction resolution
+// - Shadow color rewriting
+// - Static & functional utility root registration checks
+// - Unified built-in utility dispatch hub
+
+// ---- Color & Opacity Helpers (`Q`, `X`, `te`) ----
+
+// Format a numeric opacity like "0.5" -> "50%", "0.25" -> "25%", "1" -> "100%", or pass through raw
+fun formatAlphaValue(alpha: &String): String {
+  if (alpha == "1" || alpha == "1.0" || alpha == "100%") { return "100%" }
+  if (alpha == "0" || alpha == "0.0") { return "0%" }
+  if (strStartsWith(alpha, "0.") && alpha.len <= 5u64) {
+    // Convert 0.5 -> 50%, 0.05 -> 5%, 0.25 -> 25%, 0.125 -> 12.5%
+    val frac = strSlice(alpha, 2u64, alpha.len)
+    val mag = parseU64Dec(frac)
+    if (mag != null) {
+      val m = mag
+      if (frac.len == 1u64) { return "${m * 10u64}%" }
+      if (frac.len == 2u64) { return "${m}%" }
+      if (frac.len == 3u64) {
+        val whole = m / 10u64
+        val rem = m % 10u64
+        if (rem == 0u64) { return "${whole}%" }
+        return "${whole}.${rem}%"
+      }
+    }
+  }
+  alpha.share()
+}
+
+fun withAlpha(color: &String, alphaOpt: String?): String {
+  val alphaRaw = alphaOpt ?: return color.share()
+  val alpha = formatAlphaValue(alphaRaw)
+  if (alpha == "100%") { return color.share() }
+  "color-mix(in oklab, ${color} ${alpha}, transparent)"
+}
+
+fun withModifierOpacity(color: &String, mod: &CandModifier, theme: &Theme): String? {
+  when (mod.kind) {
+    ModKind.None -> color.share()
+    ModKind.Arbitrary -> withAlpha(color, mod.value.share())
+    ModKind.Named -> {
+      val fromTheme = theme.resolveOne(mod.value.share(), "--opacity")
+      if (fromTheme != null) {
+        return withAlpha(color, fromTheme)
+      }
+      if (isQuarterStep(mod.value)) {
+        return withAlpha(color, "${mod.value}%")
+      }
+      null
+    }
+  }
+}
+
+// Resolve a Tailwind color candidate value (named or arbitrary) with optional `/opacity` modifier
+fun resolveColorValue(
+  cv: &CandValue,
+  mod: &CandModifier,
+  theme: &Theme,
+  ns1: String,
+  ns2: String,
+  ns3: String,
+): String? {
+  if (cv.kind == CandValKind.None) { return null }
+  if (cv.kind == CandValKind.Arbitrary) {
+    return withModifierOpacity(cv.value, mod, theme)
+  }
+  val v = cv.value.share()
+  val baseColor =
+    if (v == "inherit") { "inherit" }
+    else if (v == "transparent") { "transparent" }
+    else if (v == "current") { "currentcolor" }
+    else {
+      var ns = Buf<String>()
+      if (ns1.len > 0u64) { ns.push(ns1) }
+      if (ns2.len > 0u64) { ns.push(ns2) }
+      if (ns3.len > 0u64) { ns.push(ns3) }
+      theme.resolve(v, ns, 0u32) ?: return null
+    }
+  withModifierOpacity(baseColor, mod, theme)
+}
+
+// ---- Spacing & Fraction Helpers ----
+
+fun resolveFractionCalc(fraction: &String): String? {
+  if (fraction.len == 0u64) { return null }
+  val slash = strFindByte(fraction, 47u8, 0u64) ?: return null
+  val a = strSlice(fraction, 0u64, slash)
+  val b = strSlice(fraction, slash + 1u64, fraction.len)
+  if (!isNonNegInt(a) || !isNonNegInt(b)) { return null }
+  "calc(${fraction} * 100%)"
+}
+
+fun negateExpr(v: &String, neg: Bool): String {
+  if (!neg) { return v.share() }
+  "calc(${v} * -1)"
+}
+
+fun resolveSpacingValue(
+  cv: &CandValue,
+  mod: &CandModifier,
+  theme: &Theme,
+  neg: Bool,
+  supportsFractions: Bool,
+  ns1: String,
+  ns2: String,
+  ns3: String,
+): String? {
+  if (cv.kind == CandValKind.None) { return null }
+  if (cv.kind == CandValKind.Arbitrary) {
+    if (mod.kind != ModKind.None) { return null }
+    return negateExpr(cv.value, neg)
+  }
+  // Named value
+  var ns = Buf<String>()
+  if (ns1.len > 0u64) { ns.push(ns1) }
+  if (ns2.len > 0u64) { ns.push(ns2) }
+  if (ns3.len > 0u64) { ns.push(ns3) }
+
+  val lookupKey = if (cv.fraction.len > 0u64) { cv.fraction.share() } else { cv.value.share() }
+  val fromTheme = theme.resolve(lookupKey, ns, 0u32)
+  if (fromTheme != null) {
+    return negateExpr(fromTheme, neg)
+  }
+  if (supportsFractions && cv.fraction.len > 0u64) {
+    val frac = resolveFractionCalc(cv.fraction)
+    if (frac != null) {
+      return negateExpr(frac, neg)
+    }
+  }
+  if (mod.kind != ModKind.None) { return null }
+  if (isQuarterStep(cv.value)) {
+    val sp = theme.resolveOne(null, "--spacing") ?: return null
+    if (neg) {
+      return "calc(${sp} * -${cv.value})"
+    }
+    return "calc(${sp} * ${cv.value})"
+  }
+  null
+}
+
+// ---- AST Declaration Emission Helpers ----
+
+fun decl1(arena: &mut AstArena, p1: String, v1: String): Buf<U64> {
+  var out = Buf<U64>()
+  out.push(arena.addDecl(p1, v1, false))
+  out
+}
+
+fun decl2(arena: &mut AstArena, p1: String, v1: String, p2: String, v2: String): Buf<U64> {
+  var out = Buf<U64>()
+  out.push(arena.addDecl(p1, v1, false))
+  out.push(arena.addDecl(p2, v2, false))
+  out
+}
+
+fun decl3(arena: &mut AstArena, p1: String, v1: String, p2: String, v2: String, p3: String, v3: String): Buf<U64> {
+  var out = Buf<U64>()
+  out.push(arena.addDecl(p1, v1, false))
+  out.push(arena.addDecl(p2, v2, false))
+  out.push(arena.addDecl(p3, v3, false))
+  out
+}
+
+fun decl4(
+  arena: &mut AstArena,
+  p1: String, v1: String,
+  p2: String, v2: String,
+  p3: String, v3: String,
+  p4: String, v4: String,
+): Buf<U64> {
+  var out = Buf<U64>()
+  out.push(arena.addDecl(p1, v1, false))
+  out.push(arena.addDecl(p2, v2, false))
+  out.push(arena.addDecl(p3, v3, false))
+  out.push(arena.addDecl(p4, v4, false))
+  out
+}
+
+// ---- Shadow Color Rewriting (`Je`) ----
+
+private fun isShadowLengthLike(tok: &String): Bool {
+  val b = tok.utf8
+  if (b.len == 0u64) { return false }
+  val c0 = b[0]
+  if (c0 == 45u8) {
+    return b.len >= 2u64 && (isAsciiDigit(b[1]) || b[1] == 46u8)
+  }
+  isAsciiDigit(c0) || c0 == 46u8
+}
+
+// Replace (or inject) the color token in each comma-separated shadow layer with `varName` (using color fallback)
+fun replaceShadowColors(shadowVal: &String, colorVar: &String, alphaVar: &String, isInsetForce: Bool): String {
+  val layers = segment(shadowVal, 44u8)
+  var outParts = Buf<String>()
+  for (li in 0u64 until layers.len) {
+    val layer = strTrim(layers[li])
+    val toks = segment(layer, 32u8)
+    var hasInset = false
+    var lenCount = 0u64
+    var colorTok = ""
+    for (ti in 0u64 until toks.len) {
+      val t = strTrim(toks[ti])
+      if (t.len > 0u64) {
+        if (t == "inset") {
+          hasInset = true
+        } else if (t == "inherit" || t == "initial" || t == "revert" || t == "unset") {
+          // keyword
+        } else if (isShadowLengthLike(t)) {
+          lenCount = lenCount + 1u64
+        } else if (colorTok.len == 0u64) {
+          colorTok = t
+        }
+      }
+    }
+    var rebuilt = layer.share()
+    if (lenCount >= 2u64) {
+      val origColor = if (colorTok.len > 0u64) { colorTok.share() } else { "currentcolor" }
+      val replacement = if (alphaVar.len > 0u64) {
+        "var(${colorVar}, ${origColor})"
+      } else {
+        "var(${colorVar}, ${origColor})"
+      }
+      if (colorTok.len > 0u64) {
+        rebuilt = strReplaceFirst(layer, colorTok, replacement)
+      } else {
+        rebuilt = "${layer} ${replacement}"
+      }
+      if (isInsetForce && !hasInset) {
+        rebuilt = "inset ${rebuilt}"
+      }
+    }
+    outParts.push(rebuilt)
+  }
+  strJoin(outParts, ", ")
+}
+
+// ---- Utility Root Dispatch & Recognition ----
+
+fun isBuiltinStaticUtility(root: &String): Bool {
+  isLayoutStaticUtility(root) || isVisualStaticUtility(root) || isEffectsStaticUtility(root)
+}
+
+fun isBuiltinFunctionalUtility(root: &String): Bool {
+  isLayoutFunctionalUtility(root) || isVisualFunctionalUtility(root) || isEffectsFunctionalUtility(root)
+}
+
+fun compileBuiltinStatic(root: &String, theme: &Theme, arena: &mut AstArena): Buf<U64>? {
+  val a = compileLayoutStatic(root, theme, arena)
+  if (a != null) { return a }
+  val b = compileVisualStatic(root, theme, arena)
+  if (b != null) { return b }
+  compileEffectsStatic(root, theme, arena)
+}
+
+fun compileBuiltinFunctional(cand: &Candidate, theme: &Theme, arena: &mut AstArena): Buf<U64>? {
+  val a = compileLayoutFunctional(cand, theme, arena)
+  if (a != null) { return a }
+  val b = compileVisualFunctional(cand, theme, arena)
+  if (b != null) { return b }
+  compileEffectsFunctional(cand, theme, arena)
+}

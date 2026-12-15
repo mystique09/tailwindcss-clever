@@ -1,0 +1,1049 @@
+package tailwindcss
+
+// Tailwind CSS v4.1.18 Utilities Part 3:
+// Transforms & 3D, Perspective, Interactivity (Cursor/Touch/Select/Resize/Snap/Scroll/List/Appearance/Scheme/Accent/Caret),
+// Unified Box Shadow & Ring System, Outline, Opacity, Filters & Backdrop Filters,
+// Transitions & Animations, Will-Change, Content, Contain, Forced-Color-Adjust.
+
+// ---- Static Utility Name Table (Effects, Transforms, Interactivity) ----
+
+private fun isCursorKeyword(k: &String): Bool =
+  inWordList(k, "|auto|default|pointer|wait|text|move|help|not-allowed|none|context-menu|progress|cell|crosshair|vertical-text|alias|copy|no-drop|grab|grabbing|all-scroll|col-resize|row-resize|n-resize|e-resize|s-resize|w-resize|ne-resize|nw-resize|se-resize|sw-resize|ew-resize|ns-resize|nesw-resize|nwse-resize|zoom-in|zoom-out|")
+
+private fun isScrollSpacingStatic(s: &String): Bool {
+  if (!strEndsWith(s, "-px")) { return false }
+  val neg = strStartsWith(s, "-")
+  val p = strSlice(s, if (neg) { 1u64 } else { 0u64 }, s.len - 3u64)
+  if (p == "scroll-m" || p == "scroll-mx" || p == "scroll-my" || p == "scroll-ms" || p == "scroll-me" ||
+      p == "scroll-mt" || p == "scroll-mr" || p == "scroll-mb" || p == "scroll-ml") {
+    return true
+  }
+  if (!neg && (p == "scroll-p" || p == "scroll-px" || p == "scroll-py" || p == "scroll-ps" || p == "scroll-pe" ||
+               p == "scroll-pt" || p == "scroll-pr" || p == "scroll-pb" || p == "scroll-pl")) {
+    return true
+  }
+  false
+}
+
+fun isEffectsStaticUtility(s: &String): Bool {
+  if (strStartsWith(s, "cursor-") && isCursorKeyword(strSlice(s, 7u64, s.len))) { return true }
+  if (isScrollSpacingStatic(s)) { return true }
+  if (inWordList(s, "|translate-none|translate-3d|translate-full|-translate-full|translate-px|-translate-px|translate-x-full|-translate-x-full|translate-x-px|-translate-x-px|translate-y-full|-translate-y-full|translate-y-px|-translate-y-px|translate-z-px|-translate-z-px|scale-none|scale-3d|rotate-none|transform-cpu|transform-gpu|transform-none|transform-flat|transform-3d|transform-content|transform-border|transform-fill|transform-stroke|transform-view|backface-visible|backface-hidden|touch-auto|touch-none|touch-manipulation|touch-pan-x|touch-pan-left|touch-pan-right|touch-pan-y|touch-pan-up|touch-pan-down|touch-pinch-zoom|select-none|select-text|select-all|select-auto|resize-none|resize-x|resize-y|resize|snap-none|snap-x|snap-y|snap-both|snap-mandatory|snap-proximity|snap-align-none|snap-start|snap-end|snap-center|snap-normal|snap-always|list-inside|list-outside|appearance-none|appearance-auto|scheme-normal|scheme-dark|scheme-light|scheme-light-dark|scheme-only-dark|scheme-only-light|accent-auto|")) {
+    return true
+  }
+  inWordList(s, "|shadow-initial|inset-shadow-initial|ring-inset|outline-hidden|outline-none|outline-solid|outline-dashed|outline-dotted|outline-double|drop-shadow-none|transition-discrete|transition-normal|duration-initial|will-change-auto|will-change-scroll|will-change-contents|will-change-transform|content-none|contain-none|contain-content|contain-strict|contain-size|contain-inline-size|contain-layout|contain-paint|contain-style|forced-color-adjust-none|forced-color-adjust-auto|")
+}
+
+// ---- Functional Utility Name Table (Effects, Transforms, Interactivity) ----
+
+fun isEffectsFunctionalUtility(r: &String): Bool =
+  inWordList(r, "|origin|perspective-origin|perspective|translate|-translate|translate-x|-translate-x|translate-y|-translate-y|translate-z|-translate-z|scale|-scale|scale-x|-scale-x|scale-y|-scale-y|scale-z|-scale-z|rotate|-rotate|rotate-x|-rotate-x|rotate-y|-rotate-y|rotate-z|-rotate-z|skew|-skew|skew-x|-skew-x|skew-y|-skew-y|transform|cursor|list|list-image|accent|caret|scroll-m|-scroll-m|scroll-mx|-scroll-mx|scroll-my|-scroll-my|scroll-ms|-scroll-ms|scroll-me|-scroll-me|scroll-mt|-scroll-mt|scroll-mr|-scroll-mr|scroll-mb|-scroll-mb|scroll-ml|-scroll-ml|scroll-p|scroll-px|scroll-py|scroll-ps|scroll-pe|scroll-pt|scroll-pr|scroll-pb|scroll-pl|shadow|inset-shadow|ring|inset-ring|ring-offset|outline|outline-offset|-outline-offset|opacity|filter|backdrop-filter|blur|backdrop-blur|brightness|backdrop-brightness|contrast|backdrop-contrast|saturate|backdrop-saturate|grayscale|backdrop-grayscale|invert|backdrop-invert|sepia|backdrop-sepia|hue-rotate|-hue-rotate|backdrop-hue-rotate|-backdrop-hue-rotate|backdrop-opacity|drop-shadow|animate|transition|delay|duration|ease|will-change|content|contain|")
+
+// ---- Shared Property Chains ----
+
+private fun emitTranslateProps(arena: &mut AstArena): U64 {
+  var p = Buf<U64>()
+  p.push(arena.addPropertyAtRule("--tw-translate-x", "0", null))
+  p.push(arena.addPropertyAtRule("--tw-translate-y", "0", null))
+  p.push(arena.addPropertyAtRule("--tw-translate-z", "0", null))
+  arena.addAtRoot(p)
+}
+
+private fun emitScaleProps(arena: &mut AstArena): U64 {
+  var p = Buf<U64>()
+  p.push(arena.addPropertyAtRule("--tw-scale-x", "1", null))
+  p.push(arena.addPropertyAtRule("--tw-scale-y", "1", null))
+  p.push(arena.addPropertyAtRule("--tw-scale-z", "1", null))
+  arena.addAtRoot(p)
+}
+
+private fun emitTransformProps(arena: &mut AstArena): U64 {
+  var p = Buf<U64>()
+  p.push(arena.addPropertyAtRule("--tw-rotate-x", null, null))
+  p.push(arena.addPropertyAtRule("--tw-rotate-y", null, null))
+  p.push(arena.addPropertyAtRule("--tw-rotate-z", null, null))
+  p.push(arena.addPropertyAtRule("--tw-skew-x", null, null))
+  p.push(arena.addPropertyAtRule("--tw-skew-y", null, null))
+  arena.addAtRoot(p)
+}
+
+private fun transformChain(): String =
+  "var(--tw-rotate-x,) var(--tw-rotate-y,) var(--tw-rotate-z,) var(--tw-skew-x,) var(--tw-skew-y,)"
+
+private fun emitShadowProps(arena: &mut AstArena): U64 {
+  var p = Buf<U64>()
+  p.push(arena.addPropertyAtRule("--tw-shadow", "0 0 #0000", null))
+  p.push(arena.addPropertyAtRule("--tw-shadow-color", null, null))
+  p.push(arena.addPropertyAtRule("--tw-shadow-alpha", "100%", "<percentage>"))
+  p.push(arena.addPropertyAtRule("--tw-inset-shadow", "0 0 #0000", null))
+  p.push(arena.addPropertyAtRule("--tw-inset-shadow-color", null, null))
+  p.push(arena.addPropertyAtRule("--tw-inset-shadow-alpha", "100%", "<percentage>"))
+  p.push(arena.addPropertyAtRule("--tw-ring-color", null, null))
+  p.push(arena.addPropertyAtRule("--tw-ring-shadow", "0 0 #0000", null))
+  p.push(arena.addPropertyAtRule("--tw-inset-ring-color", null, null))
+  p.push(arena.addPropertyAtRule("--tw-inset-ring-shadow", "0 0 #0000", null))
+  p.push(arena.addPropertyAtRule("--tw-ring-inset", null, null))
+  p.push(arena.addPropertyAtRule("--tw-ring-offset-width", "0px", "<length>"))
+  p.push(arena.addPropertyAtRule("--tw-ring-offset-color", "#fff", null))
+  p.push(arena.addPropertyAtRule("--tw-ring-offset-shadow", "0 0 #0000", null))
+  arena.addAtRoot(p)
+}
+
+private fun boxShadowChain(): String =
+  "var(--tw-inset-shadow), var(--tw-inset-ring-shadow), var(--tw-ring-offset-shadow), var(--tw-ring-shadow), var(--tw-shadow)"
+
+private fun emitFilterProps(arena: &mut AstArena): U64 {
+  var p = Buf<U64>()
+  p.push(arena.addPropertyAtRule("--tw-blur", null, null))
+  p.push(arena.addPropertyAtRule("--tw-brightness", null, null))
+  p.push(arena.addPropertyAtRule("--tw-contrast", null, null))
+  p.push(arena.addPropertyAtRule("--tw-grayscale", null, null))
+  p.push(arena.addPropertyAtRule("--tw-hue-rotate", null, null))
+  p.push(arena.addPropertyAtRule("--tw-invert", null, null))
+  p.push(arena.addPropertyAtRule("--tw-opacity", null, null))
+  p.push(arena.addPropertyAtRule("--tw-saturate", null, null))
+  p.push(arena.addPropertyAtRule("--tw-sepia", null, null))
+  p.push(arena.addPropertyAtRule("--tw-drop-shadow", null, null))
+  p.push(arena.addPropertyAtRule("--tw-drop-shadow-color", null, null))
+  p.push(arena.addPropertyAtRule("--tw-drop-shadow-alpha", "100%", "<percentage>"))
+  p.push(arena.addPropertyAtRule("--tw-drop-shadow-size", null, null))
+  arena.addAtRoot(p)
+}
+
+private fun filterChain(): String =
+  "var(--tw-blur,) var(--tw-brightness,) var(--tw-contrast,) var(--tw-grayscale,) var(--tw-hue-rotate,) var(--tw-invert,) var(--tw-saturate,) var(--tw-sepia,) var(--tw-drop-shadow,)"
+
+private fun emitBackdropFilterProps(arena: &mut AstArena): U64 {
+  var p = Buf<U64>()
+  p.push(arena.addPropertyAtRule("--tw-backdrop-blur", null, null))
+  p.push(arena.addPropertyAtRule("--tw-backdrop-brightness", null, null))
+  p.push(arena.addPropertyAtRule("--tw-backdrop-contrast", null, null))
+  p.push(arena.addPropertyAtRule("--tw-backdrop-grayscale", null, null))
+  p.push(arena.addPropertyAtRule("--tw-backdrop-hue-rotate", null, null))
+  p.push(arena.addPropertyAtRule("--tw-backdrop-invert", null, null))
+  p.push(arena.addPropertyAtRule("--tw-backdrop-opacity", null, null))
+  p.push(arena.addPropertyAtRule("--tw-backdrop-saturate", null, null))
+  p.push(arena.addPropertyAtRule("--tw-backdrop-sepia", null, null))
+  arena.addAtRoot(p)
+}
+
+private fun backdropFilterChain(): String =
+  "var(--tw-backdrop-blur,) var(--tw-backdrop-brightness,) var(--tw-backdrop-contrast,) var(--tw-backdrop-grayscale,) var(--tw-backdrop-hue-rotate,) var(--tw-backdrop-invert,) var(--tw-backdrop-opacity,) var(--tw-backdrop-saturate,) var(--tw-backdrop-sepia,)"
+
+private fun emitContainProps(arena: &mut AstArena): U64 {
+  var p = Buf<U64>()
+  p.push(arena.addPropertyAtRule("--tw-contain-size", null, null))
+  p.push(arena.addPropertyAtRule("--tw-contain-layout", null, null))
+  p.push(arena.addPropertyAtRule("--tw-contain-paint", null, null))
+  p.push(arena.addPropertyAtRule("--tw-contain-style", null, null))
+  arena.addAtRoot(p)
+}
+
+private fun scrollMarginPropFor(p: &String): String? {
+  if (p == "scroll-m") { return "scroll-margin" }
+  if (p == "scroll-mx") { return "scroll-margin-inline" }
+  if (p == "scroll-my") { return "scroll-margin-block" }
+  if (p == "scroll-ms") { return "scroll-margin-inline-start" }
+  if (p == "scroll-me") { return "scroll-margin-inline-end" }
+  if (p == "scroll-mt") { return "scroll-margin-top" }
+  if (p == "scroll-mr") { return "scroll-margin-right" }
+  if (p == "scroll-mb") { return "scroll-margin-bottom" }
+  if (p == "scroll-ml") { return "scroll-margin-left" }
+  null
+}
+
+private fun scrollPaddingPropFor(p: &String): String? {
+  if (p == "scroll-p") { return "scroll-padding" }
+  if (p == "scroll-px") { return "scroll-padding-inline" }
+  if (p == "scroll-py") { return "scroll-padding-block" }
+  if (p == "scroll-ps") { return "scroll-padding-inline-start" }
+  if (p == "scroll-pe") { return "scroll-padding-inline-end" }
+  if (p == "scroll-pt") { return "scroll-padding-top" }
+  if (p == "scroll-pr") { return "scroll-padding-right" }
+  if (p == "scroll-pb") { return "scroll-padding-bottom" }
+  if (p == "scroll-pl") { return "scroll-padding-left" }
+  null
+}
+
+private fun originValFor(k: &String): String? {
+  if (k == "center") { return "center" }
+  if (k == "top") { return "top" }
+  if (k == "top-right") { return "100% 0" }
+  if (k == "right") { return "100%" }
+  if (k == "bottom-right") { return "100% 100%" }
+  if (k == "bottom") { return "bottom" }
+  if (k == "bottom-left") { return "0 100%" }
+  if (k == "left") { return "0" }
+  if (k == "top-left") { return "0 0" }
+  null
+}
+
+// ---- Effects Static Compilation ----
+
+fun compileEffectsStatic(s: &String, theme: &Theme, arena: &mut AstArena): Buf<U64>? {
+  // Translate statics
+  if (s == "translate-none") { return decl1(arena, "translate", "none") }
+  if (s == "translate-3d") {
+    var out = Buf<U64>()
+    out.push(emitTranslateProps(arena))
+    out.push(arena.addDecl("translate", "var(--tw-translate-x) var(--tw-translate-y) var(--tw-translate-z)", false))
+    return out
+  }
+  if (s == "translate-full" || s == "-translate-full" || s == "translate-px" || s == "-translate-px") {
+    val v = if (s == "translate-full") { "100%" } else if (s == "-translate-full") { "-100%" }
+            else if (s == "translate-px") { "1px" } else { "-1px" }
+    var out = Buf<U64>()
+    out.push(emitTranslateProps(arena))
+    out.push(arena.addDecl("--tw-translate-x", v.share(), false))
+    out.push(arena.addDecl("--tw-translate-y", v, false))
+    out.push(arena.addDecl("translate", "var(--tw-translate-x) var(--tw-translate-y)", false))
+    return out
+  }
+  if (s == "translate-x-full" || s == "-translate-x-full" || s == "translate-x-px" || s == "-translate-x-px" ||
+      s == "translate-y-full" || s == "-translate-y-full" || s == "translate-y-px" || s == "-translate-y-px") {
+    val isY = strContains(s, "-y-")
+    val isFull = strEndsWith(s, "-full")
+    val neg = strStartsWith(s, "-")
+    val v = if (isFull) { if (neg) { "-100%" } else { "100%" } } else { if (neg) { "-1px" } else { "1px" } }
+    var out = Buf<U64>()
+    out.push(emitTranslateProps(arena))
+    out.push(arena.addDecl(if (isY) { "--tw-translate-y" } else { "--tw-translate-x" }, v, false))
+    out.push(arena.addDecl("translate", "var(--tw-translate-x) var(--tw-translate-y)", false))
+    return out
+  }
+  if (s == "translate-z-px" || s == "-translate-z-px") {
+    val v = if (s == "-translate-z-px") { "-1px" } else { "1px" }
+    var out = Buf<U64>()
+    out.push(emitTranslateProps(arena))
+    out.push(arena.addDecl("--tw-translate-z", v, false))
+    out.push(arena.addDecl("translate", "var(--tw-translate-x) var(--tw-translate-y) var(--tw-translate-z)", false))
+    return out
+  }
+
+  // Scale, rotate, transform statics
+  if (s == "scale-none") { return decl1(arena, "scale", "none") }
+  if (s == "scale-3d") {
+    var out = Buf<U64>()
+    out.push(emitScaleProps(arena))
+    out.push(arena.addDecl("scale", "var(--tw-scale-x) var(--tw-scale-y) var(--tw-scale-z)", false))
+    return out
+  }
+  if (s == "rotate-none") { return decl1(arena, "rotate", "none") }
+  if (s == "transform-cpu") {
+    var out = Buf<U64>()
+    out.push(emitTransformProps(arena))
+    out.push(arena.addDecl("transform", transformChain(), false))
+    return out
+  }
+  if (s == "transform-gpu") {
+    var out = Buf<U64>()
+    out.push(emitTransformProps(arena))
+    out.push(arena.addDecl("transform", "translateZ(0) ${transformChain()}", false))
+    return out
+  }
+  if (s == "transform-none") { return decl1(arena, "transform", "none") }
+  if (s == "transform-flat") { return decl1(arena, "transform-style", "flat") }
+  if (s == "transform-3d") { return decl1(arena, "transform-style", "preserve-3d") }
+  if (s == "transform-content" || s == "transform-border" || s == "transform-fill" ||
+      s == "transform-stroke" || s == "transform-view") {
+    return decl1(arena, "transform-box", "${strSlice(s, 10u64, s.len)}-box")
+  }
+  if (s == "backface-visible") { return decl1(arena, "backface-visibility", "visible") }
+  if (s == "backface-hidden") { return decl1(arena, "backface-visibility", "hidden") }
+
+  // Cursor, Touch, Select, Resize, Snap, Scroll px, List, Appearance, Scheme, Accent
+  if (strStartsWith(s, "cursor-")) {
+    val k = strSlice(s, 7u64, s.len)
+    if (isCursorKeyword(k)) { return decl1(arena, "cursor", k) }
+  }
+  if (s == "touch-auto" || s == "touch-none" || s == "touch-manipulation") {
+    return decl1(arena, "touch-action", strSlice(s, 6u64, s.len))
+  }
+  if (s == "touch-pan-x" || s == "touch-pan-left" || s == "touch-pan-right" ||
+      s == "touch-pan-y" || s == "touch-pan-up" || s == "touch-pan-down" || s == "touch-pinch-zoom") {
+    var props = Buf<U64>()
+    props.push(arena.addPropertyAtRule("--tw-pan-x", null, null))
+    props.push(arena.addPropertyAtRule("--tw-pan-y", null, null))
+    props.push(arena.addPropertyAtRule("--tw-pinch-zoom", null, null))
+    var out = Buf<U64>()
+    out.push(arena.addAtRoot(props))
+    val v = strSlice(s, 6u64, s.len)
+    val varName = if (s == "touch-pinch-zoom") { "--tw-pinch-zoom" }
+      else if (s == "touch-pan-y" || s == "touch-pan-up" || s == "touch-pan-down") { "--tw-pan-y" }
+      else { "--tw-pan-x" }
+    out.push(arena.addDecl(varName, v, false))
+    out.push(arena.addDecl("touch-action", "var(--tw-pan-x,) var(--tw-pan-y,) var(--tw-pinch-zoom,)", false))
+    return out
+  }
+  if (s == "select-none" || s == "select-text" || s == "select-all" || s == "select-auto") {
+    val v = strSlice(s, 7u64, s.len)
+    return decl2(arena, "-webkit-user-select", v.share(), "user-select", v)
+  }
+  if (s == "resize-none") { return decl1(arena, "resize", "none") }
+  if (s == "resize-x") { return decl1(arena, "resize", "horizontal") }
+  if (s == "resize-y") { return decl1(arena, "resize", "vertical") }
+  if (s == "resize") { return decl1(arena, "resize", "both") }
+  if (s == "snap-none") { return decl1(arena, "scroll-snap-type", "none") }
+  if (s == "snap-x" || s == "snap-y" || s == "snap-both") {
+    var out = Buf<U64>()
+    out.push(arena.addAtRootProperty("--tw-scroll-snap-strictness", "proximity", null))
+    out.push(arena.addDecl("scroll-snap-type", "${strSlice(s, 5u64, s.len)} var(--tw-scroll-snap-strictness)", false))
+    return out
+  }
+  if (s == "snap-mandatory" || s == "snap-proximity") {
+    var out = Buf<U64>()
+    out.push(arena.addAtRootProperty("--tw-scroll-snap-strictness", "proximity", null))
+    out.push(arena.addDecl("--tw-scroll-snap-strictness", strSlice(s, 5u64, s.len), false))
+    return out
+  }
+  if (s == "snap-align-none") { return decl1(arena, "scroll-snap-align", "none") }
+  if (s == "snap-start" || s == "snap-end" || s == "snap-center") {
+    return decl1(arena, "scroll-snap-align", strSlice(s, 5u64, s.len))
+  }
+  if (s == "snap-normal" || s == "snap-always") {
+    return decl1(arena, "scroll-snap-stop", strSlice(s, 5u64, s.len))
+  }
+  if (strEndsWith(s, "-px")) {
+    val neg = strStartsWith(s, "-")
+    val stem = strSlice(s, if (neg) { 1u64 } else { 0u64 }, s.len - 3u64)
+    val smp = scrollMarginPropFor(stem)
+    if (smp != null) { return decl1(arena, smp, if (neg) { "-1px" } else { "1px" }) }
+    if (!neg) {
+      val spp = scrollPaddingPropFor(stem)
+      if (spp != null) { return decl1(arena, spp, "1px") }
+    }
+  }
+  if (s == "list-inside") { return decl1(arena, "list-style-position", "inside") }
+  if (s == "list-outside") { return decl1(arena, "list-style-position", "outside") }
+  if (s == "appearance-none") { return decl1(arena, "appearance", "none") }
+  if (s == "appearance-auto") { return decl1(arena, "appearance", "auto") }
+  if (s == "scheme-normal") { return decl1(arena, "color-scheme", "normal") }
+  if (s == "scheme-dark") { return decl1(arena, "color-scheme", "dark") }
+  if (s == "scheme-light") { return decl1(arena, "color-scheme", "light") }
+  if (s == "scheme-light-dark") { return decl1(arena, "color-scheme", "light dark") }
+  if (s == "scheme-only-dark") { return decl1(arena, "color-scheme", "only dark") }
+  if (s == "scheme-only-light") { return decl1(arena, "color-scheme", "only light") }
+  if (s == "accent-auto") { return decl1(arena, "accent-color", "auto") }
+
+  // Shadow / Ring / Outline / Filter / Transition / Misc statics
+  if (s == "shadow-initial") {
+    var out = Buf<U64>()
+    out.push(arena.addAtRootProperty("--tw-shadow-color", null, null))
+    out.push(arena.addDecl("--tw-shadow-color", "initial", false))
+    return out
+  }
+  if (s == "inset-shadow-initial") {
+    var out = Buf<U64>()
+    out.push(arena.addAtRootProperty("--tw-inset-shadow-color", null, null))
+    out.push(arena.addDecl("--tw-inset-shadow-color", "initial", false))
+    return out
+  }
+  if (s == "ring-inset") {
+    var out = Buf<U64>()
+    out.push(arena.addAtRootProperty("--tw-ring-inset", null, null))
+    out.push(arena.addDecl("--tw-ring-inset", "inset", false))
+    return out
+  }
+  if (s == "outline-hidden") {
+    var out = Buf<U64>()
+    out.push(arena.addAtRootProperty("--tw-outline-style", "solid", null))
+    out.push(arena.addDecl("--tw-outline-style", "none", false))
+    out.push(arena.addDecl("outline-style", "none", false))
+    var fc = Buf<U64>()
+    fc.push(arena.addDecl("outline", "2px solid transparent", false))
+    fc.push(arena.addDecl("outline-offset", "2px", false))
+    out.push(arena.addAtRule("@media", "(forced-colors: active)", fc))
+    return out
+  }
+  if (s == "outline-none" || s == "outline-solid" || s == "outline-dashed" ||
+      s == "outline-dotted" || s == "outline-double") {
+    val st = strSlice(s, 8u64, s.len)
+    var out = Buf<U64>()
+    out.push(arena.addAtRootProperty("--tw-outline-style", "solid", null))
+    out.push(arena.addDecl("--tw-outline-style", st.share(), false))
+    out.push(arena.addDecl("outline-style", st, false))
+    return out
+  }
+  if (s == "drop-shadow-none") {
+    var out = Buf<U64>()
+    out.push(emitFilterProps(arena))
+    out.push(arena.addDecl("--tw-drop-shadow", " ", false))
+    out.push(arena.addDecl("filter", filterChain(), false))
+    return out
+  }
+  if (s == "transition-discrete") { return decl1(arena, "transition-behavior", "allow-discrete") }
+  if (s == "transition-normal") { return decl1(arena, "transition-behavior", "normal") }
+  if (s == "duration-initial") {
+    var out = Buf<U64>()
+    out.push(arena.addAtRootProperty("--tw-duration", null, null))
+    out.push(arena.addDecl("--tw-duration", "initial", false))
+    return out
+  }
+  if (s == "will-change-auto") { return decl1(arena, "will-change", "auto") }
+  if (s == "will-change-scroll") { return decl1(arena, "will-change", "scroll-position") }
+  if (s == "will-change-contents") { return decl1(arena, "will-change", "contents") }
+  if (s == "will-change-transform") { return decl1(arena, "will-change", "transform") }
+  if (s == "content-none") {
+    var out = Buf<U64>()
+    out.push(arena.addAtRootProperty("--tw-content", "\"\"", null))
+    out.push(arena.addDecl("--tw-content", "none", false))
+    out.push(arena.addDecl("content", "none", false))
+    return out
+  }
+  if (s == "contain-none" || s == "contain-content" || s == "contain-strict") {
+    return decl1(arena, "contain", strSlice(s, 8u64, s.len))
+  }
+  if (s == "contain-size" || s == "contain-inline-size" || s == "contain-layout" ||
+      s == "contain-paint" || s == "contain-style") {
+    val v = strSlice(s, 8u64, s.len)
+    val vn = if (s == "contain-size" || s == "contain-inline-size") { "--tw-contain-size" }
+      else if (s == "contain-layout") { "--tw-contain-layout" }
+      else if (s == "contain-paint") { "--tw-contain-paint" }
+      else { "--tw-contain-style" }
+    var out = Buf<U64>()
+    out.push(emitContainProps(arena))
+    out.push(arena.addDecl(vn, v, false))
+    out.push(arena.addDecl("contain", "var(--tw-contain-size,) var(--tw-contain-layout,) var(--tw-contain-paint,) var(--tw-contain-style,)", false))
+    return out
+  }
+  if (s == "forced-color-adjust-none") { return decl1(arena, "forced-color-adjust", "none") }
+  if (s == "forced-color-adjust-auto") { return decl1(arena, "forced-color-adjust", "auto") }
+
+  null
+}
+
+// ---- Effects Functional Compilation ----
+
+private fun emitSimpleFilter(arena: &mut AstArena, isBackdrop: Bool, fnName: String, arg: String): Buf<U64> {
+  var out = Buf<U64>()
+  if (isBackdrop) {
+    out.push(emitBackdropFilterProps(arena))
+    out.push(arena.addDecl("--tw-backdrop-${fnName}", "${fnName}(${arg})", false))
+    out.push(arena.addDecl("-webkit-backdrop-filter", backdropFilterChain(), false))
+    out.push(arena.addDecl("backdrop-filter", backdropFilterChain(), false))
+  } else {
+    out.push(emitFilterProps(arena))
+    out.push(arena.addDecl("--tw-${fnName}", "${fnName}(${arg})", false))
+    out.push(arena.addDecl("filter", filterChain(), false))
+  }
+  out
+}
+
+private fun emitBoxShadowDecl(arena: &mut AstArena, isInset: Bool, shadowVal: String, mod: &CandModifier): Buf<U64>? {
+  var out = Buf<U64>()
+  out.push(emitShadowProps(arena))
+  val alphaVar = if (isInset) { "--tw-inset-shadow-alpha" } else { "--tw-shadow-alpha" }
+  val colorVar = if (isInset) { "--tw-inset-shadow-color" } else { "--tw-shadow-color" }
+  val targetVar = if (isInset) { "--tw-inset-shadow" } else { "--tw-shadow" }
+  if (mod.kind != ModKind.None) {
+    val a = if (mod.kind == ModKind.Arbitrary) { mod.value.share() }
+      else if (isNonNegInt(mod.value)) { "${mod.value}%" }
+      else { return null }
+    out.push(arena.addDecl(alphaVar.share(), a, false))
+  }
+  val rew = replaceShadowColors(shadowVal, colorVar, alphaVar, isInset)
+  out.push(arena.addDecl(targetVar, rew, false))
+  out.push(arena.addDecl("box-shadow", boxShadowChain(), false))
+  out
+}
+
+fun compileEffectsFunctional(cand: &Candidate, theme: &Theme, arena: &mut AstArena): Buf<U64>? {
+  val root = cand.root.share()
+  val neg = strStartsWith(root, "-")
+  val base = if (neg) { strSlice(root, 1u64, root.len) } else { root.share() }
+  val cv = cand.value.share()
+  val mod = cand.modifier.share()
+
+  // Origin / perspective-origin / perspective
+  if (!neg && (base == "origin" || base == "perspective-origin")) {
+    if (mod.kind != ModKind.None || cv.kind == CandValKind.None) { return null }
+    val prop = if (base == "origin") { "transform-origin" } else { "perspective-origin" }
+    val v = if (cv.kind == CandValKind.Arbitrary) { cv.value.share() }
+      else { theme.resolveOne(cv.value.share(), "--${prop}") ?: (originValFor(cv.value) ?: return null) }
+    return decl1(arena, prop, v)
+  }
+  if (!neg && base == "perspective") {
+    if (mod.kind != ModKind.None || cv.kind == CandValKind.None) { return null }
+    val v = if (cv.kind == CandValKind.Arbitrary) { cv.value.share() }
+      else if (cv.value == "none") { "none" }
+      else { theme.resolveOne(cv.value.share(), "--perspective") ?: return null }
+    return decl1(arena, "perspective", v)
+  }
+
+  // Translate (neg, fractions for x/y/both)
+  if (base == "translate" || base == "translate-x" || base == "translate-y" || base == "translate-z") {
+    val frac = base != "translate-z"
+    val v = resolveSpacingValue(cv, mod, theme, neg, frac, "--translate", "--spacing", "") ?: return null
+    var out = Buf<U64>()
+    out.push(emitTranslateProps(arena))
+    if (base == "translate") {
+      out.push(arena.addDecl("--tw-translate-x", v.share(), false))
+      out.push(arena.addDecl("--tw-translate-y", v, false))
+      out.push(arena.addDecl("translate", "var(--tw-translate-x) var(--tw-translate-y)", false))
+    } else if (base == "translate-x") {
+      out.push(arena.addDecl("--tw-translate-x", v, false))
+      out.push(arena.addDecl("translate", "var(--tw-translate-x) var(--tw-translate-y)", false))
+    } else if (base == "translate-y") {
+      out.push(arena.addDecl("--tw-translate-y", v, false))
+      out.push(arena.addDecl("translate", "var(--tw-translate-x) var(--tw-translate-y)", false))
+    } else {
+      out.push(arena.addDecl("--tw-translate-z", v, false))
+      out.push(arena.addDecl("translate", "var(--tw-translate-x) var(--tw-translate-y) var(--tw-translate-z)", false))
+    }
+    return out
+  }
+
+  // Scale (neg)
+  if (base == "scale" || base == "scale-x" || base == "scale-y" || base == "scale-z") {
+    if (mod.kind != ModKind.None || cv.kind == CandValKind.None) { return null }
+    if (base == "scale" && cv.kind == CandValKind.Arbitrary) {
+      return decl1(arena, "scale", negateExpr(cv.value, neg))
+    }
+    val v = if (cv.kind == CandValKind.Arbitrary) { negateExpr(cv.value, neg) }
+      else {
+        val th = theme.resolveOne(cv.value.share(), "--scale")
+        if (th != null) { negateExpr(th, neg) }
+        else if (isNonNegInt(cv.value)) { if (neg) { "calc(${cv.value}% * -1)" } else { "${cv.value}%" } }
+        else { return null }
+      }
+    var out = Buf<U64>()
+    out.push(emitScaleProps(arena))
+    if (base == "scale") {
+      out.push(arena.addDecl("--tw-scale-x", v.share(), false))
+      out.push(arena.addDecl("--tw-scale-y", v.share(), false))
+      out.push(arena.addDecl("--tw-scale-z", v, false))
+      out.push(arena.addDecl("scale", "var(--tw-scale-x) var(--tw-scale-y)", false))
+    } else if (base == "scale-x") {
+      out.push(arena.addDecl("--tw-scale-x", v, false))
+      out.push(arena.addDecl("scale", "var(--tw-scale-x) var(--tw-scale-y)", false))
+    } else if (base == "scale-y") {
+      out.push(arena.addDecl("--tw-scale-y", v, false))
+      out.push(arena.addDecl("scale", "var(--tw-scale-x) var(--tw-scale-y)", false))
+    } else {
+      out.push(arena.addDecl("--tw-scale-z", v, false))
+      out.push(arena.addDecl("scale", "var(--tw-scale-x) var(--tw-scale-y) var(--tw-scale-z)", false))
+    }
+    return out
+  }
+
+  // Rotate & Skew (neg)
+  if (base == "rotate") {
+    if (mod.kind != ModKind.None || cv.kind == CandValKind.None) { return null }
+    if (cv.kind == CandValKind.Arbitrary) {
+      val dt = if (cv.dataType.len > 0u64) { cv.dataType.share() } else { inferDataType(cv.value, "angle,vector") ?: "angle" }
+      if (dt == "vector") { return decl1(arena, "rotate", "${cv.value} var(--tw-rotate)") }
+      return decl1(arena, "rotate", negateExpr(cv.value, neg))
+    }
+    val th = theme.resolveOne(cv.value.share(), "--rotate")
+    if (th != null) { return decl1(arena, "rotate", negateExpr(th, neg)) }
+    if (isNonNegInt(cv.value)) {
+      return decl1(arena, "rotate", if (neg) { "calc(${cv.value}deg * -1)" } else { "${cv.value}deg" })
+    }
+    return null
+  }
+  if (base == "rotate-x" || base == "rotate-y" || base == "rotate-z" ||
+      base == "skew" || base == "skew-x" || base == "skew-y") {
+    if (mod.kind != ModKind.None || cv.kind == CandValKind.None) { return null }
+    val ns = if (strStartsWith(base, "rotate")) { "--rotate" } else { "--skew" }
+    val v = if (cv.kind == CandValKind.Arbitrary) { negateExpr(cv.value, neg) }
+      else {
+        val th = theme.resolveOne(cv.value.share(), ns)
+        if (th != null) { negateExpr(th, neg) }
+        else if (isNonNegInt(cv.value)) { if (neg) { "calc(${cv.value}deg * -1)" } else { "${cv.value}deg" } }
+        else { return null }
+      }
+    var out = Buf<U64>()
+    out.push(emitTransformProps(arena))
+    if (base == "rotate-x") { out.push(arena.addDecl("--tw-rotate-x", "rotateX(${v})", false)) }
+    else if (base == "rotate-y") { out.push(arena.addDecl("--tw-rotate-y", "rotateY(${v})", false)) }
+    else if (base == "rotate-z") { out.push(arena.addDecl("--tw-rotate-z", "rotateZ(${v})", false)) }
+    else if (base == "skew") {
+      out.push(arena.addDecl("--tw-skew-x", "skewX(${v})", false))
+      out.push(arena.addDecl("--tw-skew-y", "skewY(${v})", false))
+    } else if (base == "skew-x") { out.push(arena.addDecl("--tw-skew-x", "skewX(${v})", false)) }
+    else { out.push(arena.addDecl("--tw-skew-y", "skewY(${v})", false)) }
+    out.push(arena.addDecl("transform", transformChain(), false))
+    return out
+  }
+  if (!neg && base == "transform") {
+    if (mod.kind != ModKind.None) { return null }
+    if (cv.kind == CandValKind.None) {
+      var out = Buf<U64>()
+      out.push(emitTransformProps(arena))
+      out.push(arena.addDecl("transform", transformChain(), false))
+      return out
+    }
+    if (cv.kind == CandValKind.Arbitrary) { return decl1(arena, "transform", cv.value.share()) }
+    return null
+  }
+
+  // Cursor / List / List-Image / Accent / Caret / Scroll-M / Scroll-P
+  if (!neg && base == "cursor") {
+    if (mod.kind != ModKind.None || cv.kind == CandValKind.None) { return null }
+    val v = if (cv.kind == CandValKind.Arbitrary) { cv.value.share() }
+      else { theme.resolveOne(cv.value.share(), "--cursor") ?: return null }
+    return decl1(arena, "cursor", v)
+  }
+  if (!neg && base == "list") {
+    if (mod.kind != ModKind.None || cv.kind == CandValKind.None) { return null }
+    val v = if (cv.kind == CandValKind.Arbitrary) { cv.value.share() }
+      else if (cv.value == "none" || cv.value == "disc" || cv.value == "decimal") { cv.value.share() }
+      else { theme.resolveOne(cv.value.share(), "--list-style-type") ?: return null }
+    return decl1(arena, "list-style-type", v)
+  }
+  if (!neg && base == "list-image") {
+    if (mod.kind != ModKind.None || cv.kind == CandValKind.None) { return null }
+    val v = if (cv.kind == CandValKind.Arbitrary) { cv.value.share() }
+      else if (cv.value == "none") { "none" }
+      else { theme.resolveOne(cv.value.share(), "--list-style-image") ?: return null }
+    return decl1(arena, "list-style-image", v)
+  }
+  if (!neg && base == "accent") {
+    val col = resolveColorValue(cv, mod, theme, "--accent-color", "--color", "") ?: return null
+    return decl1(arena, "accent-color", col)
+  }
+  if (!neg && base == "caret") {
+    val col = resolveColorValue(cv, mod, theme, "--caret-color", "--color", "") ?: return null
+    return decl1(arena, "caret-color", col)
+  }
+  val smp = scrollMarginPropFor(base)
+  if (smp != null) {
+    val v = resolveSpacingValue(cv, mod, theme, neg, false, "--scroll-margin", "--spacing", "") ?: return null
+    return decl1(arena, smp, v)
+  }
+  if (!neg) {
+    val spp = scrollPaddingPropFor(base)
+    if (spp != null) {
+      val v = resolveSpacingValue(cv, mod, theme, false, false, "--scroll-padding", "--spacing", "") ?: return null
+      return decl1(arena, spp, v)
+    }
+  }
+
+  // Unified Shadow & Inset-Shadow
+  if (!neg && (base == "shadow" || base == "inset-shadow")) {
+    val isInset = base == "inset-shadow"
+    val ns = if (isInset) { "--inset-shadow" } else { "--shadow" }
+    val colVar = if (isInset) { "--tw-inset-shadow-color" } else { "--tw-shadow-color" }
+    val targetVar = if (isInset) { "--tw-inset-shadow" } else { "--tw-shadow" }
+    if (cv.kind == CandValKind.None) {
+      val defS = theme.resolveValueOne(null, ns) ?: return null
+      return emitBoxShadowDecl(arena, isInset, defS, mod)
+    }
+    if (cv.kind == CandValKind.Named && cv.value == "none" && mod.kind == ModKind.None) {
+      var out = Buf<U64>()
+      out.push(emitShadowProps(arena))
+      out.push(arena.addDecl(targetVar, "0 0 #0000", false))
+      out.push(arena.addDecl("box-shadow", boxShadowChain(), false))
+      return out
+    }
+    if (cv.kind == CandValKind.Arbitrary) {
+      val dt = if (cv.dataType.len > 0u64) { cv.dataType.share() } else { inferDataType(cv.value, "color") ?: "" }
+      if (dt == "color") {
+        val col = withModifierOpacity(cv.value, mod, theme) ?: return null
+        var out = Buf<U64>()
+        out.push(emitShadowProps(arena))
+        out.push(arena.addDecl(colVar, col, false))
+        return out
+      }
+      return emitBoxShadowDecl(arena, isInset, cv.value.share(), mod)
+    }
+    val thSh = theme.resolveValueOne(cv.value.share(), ns)
+    if (thSh != null) {
+      return emitBoxShadowDecl(arena, isInset, thSh, mod)
+    }
+    val col = resolveColorValue(cv, mod, theme, "--box-shadow-color", "--color", "") ?: return null
+    var out = Buf<U64>()
+    out.push(emitShadowProps(arena))
+    out.push(arena.addDecl(colVar, col, false))
+    return out
+  }
+
+  // Ring, Inset-Ring, Ring-Offset
+  if (!neg && (base == "ring" || base == "inset-ring")) {
+    val isInset = base == "inset-ring"
+    val colVar = if (isInset) { "--tw-inset-ring-color" } else { "--tw-ring-color" }
+    if (cv.kind == CandValKind.None) {
+      if (mod.kind != ModKind.None) { return null }
+      val defW = if (isInset) { "1px" } else { theme.resolveOne(null, "--default-ring-width") ?: "1px" }
+      val defC = if (isInset) { "currentcolor" } else { theme.resolveOne(null, "--default-ring-color") ?: "currentcolor" }
+      var out = Buf<U64>()
+      out.push(emitShadowProps(arena))
+      if (isInset) {
+        out.push(arena.addDecl("--tw-inset-ring-shadow", "inset 0 0 0 ${defW} var(--tw-inset-ring-color, ${defC})", false))
+      } else {
+        out.push(arena.addDecl("--tw-ring-shadow", "var(--tw-ring-inset,) 0 0 0 calc(${defW} + var(--tw-ring-offset-width)) var(--tw-ring-color, ${defC})", false))
+      }
+      out.push(arena.addDecl("box-shadow", boxShadowChain(), false))
+      return out
+    }
+    if (cv.kind == CandValKind.Arbitrary) {
+      val dt = if (cv.dataType.len > 0u64) { cv.dataType.share() } else { inferDataType(cv.value, "color,length") ?: "color" }
+      if (dt == "length") {
+        if (mod.kind != ModKind.None) { return null }
+        val defC = if (isInset) { "currentcolor" } else { theme.resolveOne(null, "--default-ring-color") ?: "currentcolor" }
+        var out = Buf<U64>()
+        out.push(emitShadowProps(arena))
+        if (isInset) {
+          out.push(arena.addDecl("--tw-inset-ring-shadow", "inset 0 0 0 ${cv.value} var(--tw-inset-ring-color, ${defC})", false))
+        } else {
+          out.push(arena.addDecl("--tw-ring-shadow", "var(--tw-ring-inset,) 0 0 0 calc(${cv.value} + var(--tw-ring-offset-width)) var(--tw-ring-color, ${defC})", false))
+        }
+        out.push(arena.addDecl("box-shadow", boxShadowChain(), false))
+        return out
+      }
+      val col = withModifierOpacity(cv.value, mod, theme) ?: return null
+      var out = Buf<U64>()
+      out.push(emitShadowProps(arena))
+      out.push(arena.addDecl(colVar, col, false))
+      return out
+    }
+    val col = resolveColorValue(cv, mod, theme, "--ring-color", "--color", "")
+    if (col != null) {
+      var out = Buf<U64>()
+      out.push(emitShadowProps(arena))
+      out.push(arena.addDecl(colVar, col, false))
+      return out
+    }
+    if (mod.kind != ModKind.None) { return null }
+    val wv = theme.resolveOne(cv.value.share(), "--ring-width")
+      ?: (if (isNonNegInt(cv.value)) { "${cv.value}px" } else { return null })
+    val defC = if (isInset) { "currentcolor" } else { theme.resolveOne(null, "--default-ring-color") ?: "currentcolor" }
+    var out = Buf<U64>()
+    out.push(emitShadowProps(arena))
+    if (isInset) {
+      out.push(arena.addDecl("--tw-inset-ring-shadow", "inset 0 0 0 ${wv} var(--tw-inset-ring-color, ${defC})", false))
+    } else {
+      out.push(arena.addDecl("--tw-ring-shadow", "var(--tw-ring-inset,) 0 0 0 calc(${wv} + var(--tw-ring-offset-width)) var(--tw-ring-color, ${defC})", false))
+    }
+    out.push(arena.addDecl("box-shadow", boxShadowChain(), false))
+    return out
+  }
+  if (!neg && base == "ring-offset") {
+    if (cv.kind == CandValKind.None) { return null }
+    if (cv.kind == CandValKind.Arbitrary) {
+      val dt = if (cv.dataType.len > 0u64) { cv.dataType.share() } else { inferDataType(cv.value, "color,length") ?: "color" }
+      if (dt == "length") {
+        if (mod.kind != ModKind.None) { return null }
+        var out = Buf<U64>()
+        out.push(emitShadowProps(arena))
+        out.push(arena.addDecl("--tw-ring-offset-width", cv.value.share(), false))
+        out.push(arena.addDecl("--tw-ring-offset-shadow", "var(--tw-ring-inset,) 0 0 0 var(--tw-ring-offset-width) var(--tw-ring-offset-color)", false))
+        return out
+      }
+      val col = withModifierOpacity(cv.value, mod, theme) ?: return null
+      var out = Buf<U64>()
+      out.push(emitShadowProps(arena))
+      out.push(arena.addDecl("--tw-ring-offset-color", col, false))
+      return out
+    }
+    if (mod.kind == ModKind.None) {
+      val wvOpt = theme.resolveOne(cv.value.share(), "--ring-offset-width")
+      val wv = if (wvOpt != null) { wvOpt } else if (isNonNegInt(cv.value)) { "${cv.value}px" } else { "" }
+      if (wv.len > 0u64) {
+        var out = Buf<U64>()
+        out.push(emitShadowProps(arena))
+        out.push(arena.addDecl("--tw-ring-offset-width", wv, false))
+        out.push(arena.addDecl("--tw-ring-offset-shadow", "var(--tw-ring-inset,) 0 0 0 var(--tw-ring-offset-width) var(--tw-ring-offset-color)", false))
+        return out
+      }
+    }
+    val col = resolveColorValue(cv, mod, theme, "--ring-offset-color", "--color", "") ?: return null
+    var out = Buf<U64>()
+    out.push(emitShadowProps(arena))
+    out.push(arena.addDecl("--tw-ring-offset-color", col, false))
+    return out
+  }
+
+  // Outline & Outline-offset
+  if (!neg && base == "outline") {
+    if (cv.kind == CandValKind.None) {
+      if (mod.kind != ModKind.None) { return null }
+      val defW = theme.resolveOne(null, "--default-outline-width") ?: "1px"
+      var out = Buf<U64>()
+      out.push(arena.addAtRootProperty("--tw-outline-style", "solid", null))
+      out.push(arena.addDecl("outline-style", "var(--tw-outline-style)", false))
+      out.push(arena.addDecl("outline-width", defW, false))
+      return out
+    }
+    if (cv.kind == CandValKind.Arbitrary) {
+      val dt = if (cv.dataType.len > 0u64) { cv.dataType.share() }
+        else { inferDataType(cv.value, "color,length,number,percentage") ?: "color" }
+      if (dt == "length" || dt == "number" || dt == "percentage") {
+        if (mod.kind != ModKind.None) { return null }
+        var out = Buf<U64>()
+        out.push(arena.addAtRootProperty("--tw-outline-style", "solid", null))
+        out.push(arena.addDecl("outline-style", "var(--tw-outline-style)", false))
+        out.push(arena.addDecl("outline-width", cv.value.share(), false))
+        return out
+      }
+      val col = withModifierOpacity(cv.value, mod, theme) ?: return null
+      return decl1(arena, "outline-color", col)
+    }
+    val col = resolveColorValue(cv, mod, theme, "--outline-color", "--color", "")
+    if (col != null) { return decl1(arena, "outline-color", col) }
+    if (mod.kind != ModKind.None) { return null }
+    val wv = theme.resolveOne(cv.value.share(), "--outline-width")
+      ?: (if (isNonNegInt(cv.value)) { "${cv.value}px" } else { return null })
+    var out = Buf<U64>()
+    out.push(arena.addAtRootProperty("--tw-outline-style", "solid", null))
+    out.push(arena.addDecl("outline-style", "var(--tw-outline-style)", false))
+    out.push(arena.addDecl("outline-width", wv, false))
+    return out
+  }
+  if (base == "outline-offset") {
+    if (mod.kind != ModKind.None || cv.kind == CandValKind.None) { return null }
+    if (cv.kind == CandValKind.Arbitrary) { return decl1(arena, "outline-offset", negateExpr(cv.value, neg)) }
+    val th = theme.resolveOne(cv.value.share(), "--outline-offset")
+    if (th != null) { return decl1(arena, "outline-offset", negateExpr(th, neg)) }
+    if (isNonNegInt(cv.value)) {
+      return decl1(arena, "outline-offset", if (neg) { "calc(${cv.value}px * -1)" } else { "${cv.value}px" })
+    }
+    return null
+  }
+
+  // Opacity
+  if (!neg && base == "opacity") {
+    if (mod.kind != ModKind.None || cv.kind == CandValKind.None) { return null }
+    if (cv.kind == CandValKind.Arbitrary) { return decl1(arena, "opacity", cv.value.share()) }
+    val th = theme.resolveOne(cv.value.share(), "--opacity")
+    if (th != null) { return decl1(arena, "opacity", th) }
+    if (isQuarterStep(cv.value)) { return decl1(arena, "opacity", "${cv.value}%") }
+    return null
+  }
+
+  // Filters & Backdrop Filters
+  if (!neg && (base == "filter" || base == "backdrop-filter")) {
+    if (mod.kind != ModKind.None) { return null }
+    val isBk = base == "backdrop-filter"
+    val v = if (cv.kind == CandValKind.None) { if (isBk) { backdropFilterChain() } else { filterChain() } }
+      else if (cv.kind == CandValKind.Named && cv.value == "none") { "none" }
+      else if (cv.kind == CandValKind.Arbitrary) { cv.value.share() }
+      else { return null }
+    var out = Buf<U64>()
+    if (isBk) {
+      if (cv.kind == CandValKind.None) { out.push(emitBackdropFilterProps(arena)) }
+      out.push(arena.addDecl("-webkit-backdrop-filter", v.share(), false))
+      out.push(arena.addDecl("backdrop-filter", v, false))
+    } else {
+      if (cv.kind == CandValKind.None) { out.push(emitFilterProps(arena)) }
+      out.push(arena.addDecl("filter", v, false))
+    }
+    return out
+  }
+  if (!neg && (base == "blur" || base == "backdrop-blur")) {
+    if (mod.kind != ModKind.None) { return null }
+    val isBk = base == "backdrop-blur"
+    if (cv.kind == CandValKind.Named && cv.value == "none") {
+      var out = Buf<U64>()
+      if (isBk) {
+        out.push(emitBackdropFilterProps(arena))
+        out.push(arena.addDecl("--tw-backdrop-blur", " ", false))
+        out.push(arena.addDecl("-webkit-backdrop-filter", backdropFilterChain(), false))
+        out.push(arena.addDecl("backdrop-filter", backdropFilterChain(), false))
+      } else {
+        out.push(emitFilterProps(arena))
+        out.push(arena.addDecl("--tw-blur", " ", false))
+        out.push(arena.addDecl("filter", filterChain(), false))
+      }
+      return out
+    }
+    val arg = if (cv.kind == CandValKind.None) {
+      if (isBk) { theme.resolveTwo(null, "--backdrop-blur", "--blur") ?: return null }
+      else { theme.resolveOne(null, "--blur") ?: return null }
+    } else if (cv.kind == CandValKind.Arbitrary) {
+      cv.value.share()
+    } else {
+      if (isBk) { theme.resolveTwo(cv.value.share(), "--backdrop-blur", "--blur") ?: return null }
+      else { theme.resolveOne(cv.value.share(), "--blur") ?: return null }
+    }
+    return emitSimpleFilter(arena, isBk, "blur", arg)
+  }
+  if (!neg && (base == "brightness" || base == "backdrop-brightness" ||
+               base == "contrast" || base == "backdrop-contrast" ||
+               base == "saturate" || base == "backdrop-saturate")) {
+    if (mod.kind != ModKind.None || cv.kind == CandValKind.None) { return null }
+    val isBk = strStartsWith(base, "backdrop-")
+    val fn = if (isBk) { strSlice(base, 9u64, base.len) } else { base.share() }
+    val arg = if (cv.kind == CandValKind.Arbitrary) { cv.value.share() }
+      else if (isNonNegInt(cv.value)) { "${cv.value}%" }
+      else { return null }
+    return emitSimpleFilter(arena, isBk, fn, arg)
+  }
+  if (!neg && (base == "grayscale" || base == "backdrop-grayscale" ||
+               base == "invert" || base == "backdrop-invert" ||
+               base == "sepia" || base == "backdrop-sepia")) {
+    if (mod.kind != ModKind.None) { return null }
+    val isBk = strStartsWith(base, "backdrop-")
+    val fn = if (isBk) { strSlice(base, 9u64, base.len) } else { base.share() }
+    val arg = if (cv.kind == CandValKind.None) { "100%" }
+      else if (cv.kind == CandValKind.Arbitrary) { cv.value.share() }
+      else if (isNonNegInt(cv.value)) { "${cv.value}%" }
+      else { return null }
+    return emitSimpleFilter(arena, isBk, fn, arg)
+  }
+  if (base == "hue-rotate" || base == "backdrop-hue-rotate") {
+    if (mod.kind != ModKind.None || cv.kind == CandValKind.None) { return null }
+    val isBk = base == "backdrop-hue-rotate"
+    val arg = if (cv.kind == CandValKind.Arbitrary) { negateExpr(cv.value, neg) }
+      else if (isNonNegInt(cv.value)) { if (neg) { "calc(${cv.value}deg * -1)" } else { "${cv.value}deg" } }
+      else { return null }
+    return emitSimpleFilter(arena, isBk, "hue-rotate", arg)
+  }
+  if (!neg && base == "backdrop-opacity") {
+    if (mod.kind != ModKind.None || cv.kind == CandValKind.None) { return null }
+    val arg = if (cv.kind == CandValKind.Arbitrary) { cv.value.share() }
+      else {
+        theme.resolveTwo(cv.value.share(), "--backdrop-opacity", "--opacity")
+          ?: (if (isQuarterStep(cv.value)) { "${cv.value}%" } else { return null })
+      }
+    return emitSimpleFilter(arena, true, "opacity", arg)
+  }
+  if (!neg && base == "drop-shadow") {
+    var out = Buf<U64>()
+    out.push(emitFilterProps(arena))
+    if (cv.kind == CandValKind.None) {
+      val defS = theme.resolveValueOne(null, "--drop-shadow") ?: return null
+      val rew = replaceShadowColors(defS, "--tw-drop-shadow-color", "--tw-drop-shadow-alpha", false)
+      out.push(arena.addDecl("--tw-drop-shadow-size", "drop-shadow(${rew})", false))
+      out.push(arena.addDecl("--tw-drop-shadow", "var(--tw-drop-shadow-size)", false))
+      out.push(arena.addDecl("filter", filterChain(), false))
+      return out
+    }
+    if (cv.kind == CandValKind.Arbitrary) {
+      val dt = if (cv.dataType.len > 0u64) { cv.dataType.share() } else { inferDataType(cv.value, "color") ?: "" }
+      if (dt == "color") {
+        val col = withModifierOpacity(cv.value, mod, theme) ?: return null
+        out.push(arena.addDecl("--tw-drop-shadow-color", col, false))
+        return out
+      }
+      val rew = replaceShadowColors(cv.value, "--tw-drop-shadow-color", "--tw-drop-shadow-alpha", false)
+      out.push(arena.addDecl("--tw-drop-shadow-size", "drop-shadow(${rew})", false))
+      out.push(arena.addDecl("--tw-drop-shadow", "var(--tw-drop-shadow-size)", false))
+      out.push(arena.addDecl("filter", filterChain(), false))
+      return out
+    }
+    val thDs = theme.resolveValueOne(cv.value.share(), "--drop-shadow")
+    if (thDs != null) {
+      if (mod.kind != ModKind.None) {
+        val a = if (mod.kind == ModKind.Arbitrary) { mod.value.share() }
+          else if (isNonNegInt(mod.value)) { "${mod.value}%" }
+          else { return null }
+        out.push(arena.addDecl("--tw-drop-shadow-alpha", a, false))
+      }
+      val rew = replaceShadowColors(thDs, "--tw-drop-shadow-color", "--tw-drop-shadow-alpha", false)
+      out.push(arena.addDecl("--tw-drop-shadow-size", "drop-shadow(${rew})", false))
+      val thDsVar = theme.resolveOne(cv.value.share(), "--drop-shadow")
+      if (mod.kind == ModKind.None && thDsVar != null) {
+        val dv = thDsVar
+        out.push(arena.addDecl("--tw-drop-shadow", "drop-shadow(${dv})", false))
+      } else {
+        out.push(arena.addDecl("--tw-drop-shadow", "var(--tw-drop-shadow-size)", false))
+      }
+      out.push(arena.addDecl("filter", filterChain(), false))
+      return out
+    }
+    val col = resolveColorValue(cv, mod, theme, "--drop-shadow-color", "--color", "") ?: return null
+    out.push(arena.addDecl("--tw-drop-shadow-color", col, false))
+    return out
+  }
+
+  // Animations & Transitions
+  if (!neg && base == "animate") {
+    if (mod.kind != ModKind.None || cv.kind == CandValKind.None) { return null }
+    val v = if (cv.kind == CandValKind.Arbitrary) { cv.value.share() }
+      else if (cv.value == "none") { "none" }
+      else { theme.resolveOne(cv.value.share(), "--animate") ?: return null }
+    return decl1(arena, "animation", v)
+  }
+  if (!neg && base == "transition") {
+    if (mod.kind != ModKind.None) { return null }
+    val defDur = theme.resolveOne(null, "--default-transition-duration") ?: "0s"
+    val defEase = theme.resolveOne(null, "--default-transition-timing-function") ?: "ease"
+    if (cv.kind == CandValKind.Named && cv.value == "none") {
+      return decl1(arena, "transition-property", "none")
+    }
+    val propVal = if (cv.kind == CandValKind.None) {
+      "color, background-color, border-color, outline-color, text-decoration-color, fill, stroke, --tw-gradient-from, --tw-gradient-via, --tw-gradient-to, opacity, box-shadow, transform, translate, scale, rotate, filter, -webkit-backdrop-filter, backdrop-filter, display, content-visibility, overlay, pointer-events"
+    } else if (cv.kind == CandValKind.Arbitrary) {
+      cv.value.share()
+    } else if (cv.value == "all") {
+      "all"
+    } else if (cv.value == "colors") {
+      "color, background-color, border-color, outline-color, text-decoration-color, fill, stroke, --tw-gradient-from, --tw-gradient-via, --tw-gradient-to"
+    } else if (cv.value == "opacity") {
+      "opacity"
+    } else if (cv.value == "shadow") {
+      "box-shadow"
+    } else if (cv.value == "transform") {
+      "transform, translate, scale, rotate"
+    } else {
+      theme.resolveOne(cv.value.share(), "--transition-property") ?: return null
+    }
+    return decl3(arena,
+      "transition-property", propVal,
+      "transition-timing-function", "var(--tw-ease, ${defEase})",
+      "transition-duration", "var(--tw-duration, ${defDur})"
+    )
+  }
+  if (!neg && base == "delay") {
+    if (mod.kind != ModKind.None || cv.kind == CandValKind.None) { return null }
+    val v = if (cv.kind == CandValKind.Arbitrary) { cv.value.share() }
+      else {
+        theme.resolveOne(cv.value.share(), "--transition-delay")
+          ?: (if (isNonNegInt(cv.value)) { "${cv.value}ms" } else { return null })
+      }
+    return decl1(arena, "transition-delay", v)
+  }
+  if (!neg && base == "duration") {
+    if (mod.kind != ModKind.None || cv.kind == CandValKind.None) { return null }
+    val v = if (cv.kind == CandValKind.Arbitrary) { cv.value.share() }
+      else {
+        theme.resolveOne(cv.value.share(), "--transition-duration")
+          ?: (if (isNonNegInt(cv.value)) { "${cv.value}ms" } else { return null })
+      }
+    var out = Buf<U64>()
+    out.push(arena.addAtRootProperty("--tw-duration", null, null))
+    out.push(arena.addDecl("--tw-duration", v.share(), false))
+    out.push(arena.addDecl("transition-duration", v, false))
+    return out
+  }
+  if (!neg && base == "ease") {
+    if (mod.kind != ModKind.None || cv.kind == CandValKind.None) { return null }
+    if (cv.kind == CandValKind.Named && cv.value == "initial") {
+      var out = Buf<U64>()
+      out.push(arena.addAtRootProperty("--tw-ease", null, null))
+      out.push(arena.addDecl("--tw-ease", "initial", false))
+      return out
+    }
+    val v = if (cv.kind == CandValKind.Arbitrary) { cv.value.share() }
+      else if (cv.value == "linear") { "linear" }
+      else { theme.resolveOne(cv.value.share(), "--ease") ?: return null }
+    var out = Buf<U64>()
+    out.push(arena.addAtRootProperty("--tw-ease", null, null))
+    out.push(arena.addDecl("--tw-ease", v.share(), false))
+    out.push(arena.addDecl("transition-timing-function", v, false))
+    return out
+  }
+
+  // Misc: will-change, content, contain
+  if (!neg && base == "will-change") {
+    if (mod.kind != ModKind.None || cv.kind != CandValKind.Arbitrary) { return null }
+    return decl1(arena, "will-change", cv.value.share())
+  }
+  if (!neg && base == "content") {
+    if (mod.kind != ModKind.None || cv.kind == CandValKind.None) { return null }
+    val v = if (cv.kind == CandValKind.Arbitrary) { cv.value.share() }
+      else { theme.resolveOne(cv.value.share(), "--content") ?: return null }
+    var out = Buf<U64>()
+    out.push(arena.addAtRootProperty("--tw-content", "\"\"", null))
+    out.push(arena.addDecl("--tw-content", v, false))
+    out.push(arena.addDecl("content", "var(--tw-content)", false))
+    return out
+  }
+  if (!neg && base == "contain") {
+    if (mod.kind != ModKind.None || cv.kind != CandValKind.Arbitrary) { return null }
+    return decl1(arena, "contain", cv.value.share())
+  }
+
+  null
+}
