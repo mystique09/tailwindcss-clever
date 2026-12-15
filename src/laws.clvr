@@ -1,0 +1,68 @@
+package tailwindcss
+
+// Machine-checked formal laws for core compiler bitmask, character-class,
+// hex-decoding, and compatibility invariants (verified by CleverLang's SAT/LRAT kernel).
+
+// ---- Character classification & ASCII normalization laws ----
+
+law lowerByte_idempotent(c: U8):
+  lowerByte(lowerByte(c)) == lowerByte(c)
+  proof by bv
+
+law lowerByte_never_upper(c: U8):
+  !isAsciiUpper(lowerByte(c))
+  proof by bv
+
+law ascii_digit_is_hex(c: U8):
+  !isAsciiDigit(c) || isHexDigit(c)
+  proof by bv
+
+law hexVal_bounded(c: U8):
+  hexVal(c) < 16u64
+  proof by bv
+
+law digit_hexVal_exact(c: U8):
+  !isAsciiDigit(c) || hexVal(c) == (c - 48u8).toU64()
+  proof by bv
+
+law ws_alnum_disjoint(c: U8):
+  !(isAsciiWs(c) && isAsciiAlnum(c))
+  proof by bv
+
+// ---- ThemeOptions & Polyfills bitmask algebra laws ----
+
+law theme_mark_used_preserves_flags(opts: U32):
+  ((opts | THEME_USED) & THEME_INLINE) == (opts & THEME_INLINE) &&
+  ((opts | THEME_USED) & THEME_REFERENCE) == (opts & THEME_REFERENCE) &&
+  ((opts | THEME_USED) & THEME_DEFAULT) == (opts & THEME_DEFAULT) &&
+  ((opts | THEME_USED) & THEME_STATIC) == (opts & THEME_STATIC) &&
+  ((opts | THEME_USED) & THEME_USED) == THEME_USED
+  proof by bv
+
+law theme_flags_distinct():
+  (THEME_INLINE & THEME_REFERENCE) == 0u32 &&
+  (THEME_INLINE & THEME_DEFAULT) == 0u32 &&
+  (THEME_INLINE & THEME_STATIC) == 0u32 &&
+  (THEME_INLINE & THEME_USED) == 0u32 &&
+  (THEME_REFERENCE & THEME_DEFAULT) == 0u32 &&
+  (THEME_REFERENCE & THEME_STATIC) == 0u32 &&
+  (THEME_REFERENCE & THEME_USED) == 0u32 &&
+  (THEME_DEFAULT & THEME_STATIC) == 0u32 &&
+  (THEME_DEFAULT & THEME_USED) == 0u32 &&
+  (THEME_STATIC & THEME_USED) == 0u32
+  proof by bv
+
+// ---- Compound variant compatibility algebra laws ----
+
+law compound_never_disjoint(x: U32):
+  (COMPOUND_NEVER & x) == 0u32
+  proof by bv
+
+law compound_both_covers_kinds(x: U32):
+  x > 3u32 || x == 0u32 || (COMPOUND_BOTH & x) != 0u32
+  proof by bv
+
+law polyfill_all_combines():
+  POLYFILL_ALL == (POLYFILL_AT_PROPERTY | POLYFILL_COLOR_MIX) &&
+  (POLYFILL_AT_PROPERTY & POLYFILL_COLOR_MIX) == 0u32
+  proof by bv
