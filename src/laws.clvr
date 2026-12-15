@@ -88,6 +88,49 @@ private inline fun specCmpDimParts(
 private inline fun specHexChar(d: U8): U8 =
   if (d < 10u8) { d + 48u8 } else { d + 87u8 }
 
+// Matches extended 4-flag CLI resolution (`host/tw_cli.c`, `cli/main.clvr`, `compile.clvr`)
+private inline fun specCompilerAllFlags(): U32 =
+  FLAG_MINIFY | FLAG_NO_POLYFILLS | FLAG_NO_LICENSE | FLAG_OPTIMIZE
+
+private inline fun specCliResolveFlags(
+  baseFlags: U32,
+  cliMinify: Bool,
+  cliOptimize: Bool,
+  cliNoOptimize: Bool,
+): U32 {
+  val withMin = if (cliMinify) { baseFlags | FLAG_MINIFY } else { baseFlags }
+  val wantOpt = (cliOptimize || cliMinify) && !cliNoOptimize
+  if (wantOpt) { withMin | FLAG_OPTIMIZE }
+  else if (cliNoOptimize) { withMin & ~FLAG_OPTIMIZE }
+  else { withMin }
+}
+
+// Exact viewport semantics of media range operators over all U64 dimensions (`optimize.clvr`)
+private inline fun specEvalRangeOp(op: U32, actual: U64, bound: U64): Bool =
+  if (op == RANGE_OP_GE) { actual >= bound }
+  else if (op == RANGE_OP_LE) { actual <= bound }
+  else if (op == RANGE_OP_LT) { actual < bound }
+  else if (op == RANGE_OP_GT) { actual > bound }
+  else { false }
+
+// Lowered min/max + optional `not` media query semantics (`optimize.clvr`)
+private inline fun specEvalLoweredRange(op: U32, actual: U64, bound: U64): Bool {
+  val base = if (rangeOpIsMin(op)) { actual >= bound } else { actual <= bound }
+  if (rangeOpNeedsNot(op)) { !base } else { base }
+}
+
+// Inverse of `mapMaskCompositeTag` on the 4 standard mask-composite keywords (`optimize.clvr`)
+private inline fun specWebkitToStdMaskComp(wkTag: U32): U32 =
+  if (wkTag == WEBKIT_MASK_COMP_SOURCE_IN) { MASK_COMP_INTERSECT }
+  else if (wkTag == WEBKIT_MASK_COMP_SOURCE_OVER) { MASK_COMP_ADD }
+  else if (wkTag == WEBKIT_MASK_COMP_SOURCE_OUT) { MASK_COMP_SUBTRACT }
+  else if (wkTag == WEBKIT_MASK_COMP_XOR) { MASK_COMP_EXCLUDE }
+  else { MASK_COMP_OTHER }
+
+// 8-bit hex channel reconstruction from two hex ASCII nibbles
+private inline fun specHexByte(hi: U8, lo: U8): U64 =
+  (hexVal(hi) << 4u64) | hexVal(lo)
+
 // ============================================================================
 // 1. Byte & Scanner Predicates (`text.clvr`, `scanner.clvr`, `candidate.clvr`, `ast.clvr`)
 // ============================================================================
@@ -649,4 +692,165 @@ law utf8_4byte_encode_decode_valid(cp: U32):
     (((0x80u8 | ((cp >> 12u32) & 0x3fu32).truncU8()) & 0x3fu8).toU32() << 12u32) |
     (((0x80u8 | ((cp >> 6u32) & 0x3fu32).truncU8()) & 0x3fu8).toU32() << 6u32) |
     ((0x80u8 | (cp & 0x3fu32).truncU8()) & 0x3fu8).toU32()) == cp)
+  proof by bv
+
+// ============================================================================
+// 7. Extended 4-Flag Compiler Bitmask & Browser Optimization Laws (`compile.clvr`, `optimize.clvr`)
+// ============================================================================
+
+law compiler_flags_4bit_distinct_and_coverage(flags: U32):
+  FLAG_MINIFY != 0u32 && (FLAG_MINIFY & (FLAG_MINIFY - 1u32)) == 0u32 &&
+  FLAG_NO_POLYFILLS != 0u32 && (FLAG_NO_POLYFILLS & (FLAG_NO_POLYFILLS - 1u32)) == 0u32 &&
+  FLAG_NO_LICENSE != 0u32 && (FLAG_NO_LICENSE & (FLAG_NO_LICENSE - 1u32)) == 0u32 &&
+  FLAG_OPTIMIZE != 0u32 && (FLAG_OPTIMIZE & (FLAG_OPTIMIZE - 1u32)) == 0u32 &&
+  (FLAG_OPTIMIZE & FLAG_MINIFY) == 0u32 &&
+  (FLAG_OPTIMIZE & FLAG_NO_POLYFILLS) == 0u32 &&
+  (FLAG_OPTIMIZE & FLAG_NO_LICENSE) == 0u32 &&
+  specCompilerAllFlags() == 15u32 &&
+  (flags & specCompilerAllFlags()) <= 15u32 &&
+  (((flags ^ FLAG_OPTIMIZE) & FLAG_MINIFY) == (flags & FLAG_MINIFY)) &&
+  (((flags ^ FLAG_OPTIMIZE) & FLAG_NO_POLYFILLS) == (flags & FLAG_NO_POLYFILLS)) &&
+  (((flags ^ FLAG_OPTIMIZE) & FLAG_NO_LICENSE) == (flags & FLAG_NO_LICENSE)) &&
+  (((flags | FLAG_OPTIMIZE) | FLAG_OPTIMIZE) == (flags | FLAG_OPTIMIZE)) &&
+  (((flags & ~FLAG_OPTIMIZE) & ~FLAG_OPTIMIZE) == (flags & ~FLAG_OPTIMIZE))
+  proof by bv
+
+law cli_minify_sets_minify_and_optimize(baseFlags: U32, cliOpt: Bool):
+  (specCliResolveFlags(baseFlags, true, cliOpt, false) & FLAG_MINIFY) != 0u32 &&
+  (specCliResolveFlags(baseFlags, true, cliOpt, false) & FLAG_OPTIMIZE) != 0u32 &&
+  (specCliResolveFlags(baseFlags, true, cliOpt, false) & FLAG_NO_POLYFILLS) == (baseFlags & FLAG_NO_POLYFILLS) &&
+  (specCliResolveFlags(baseFlags, true, cliOpt, false) & FLAG_NO_LICENSE) == (baseFlags & FLAG_NO_LICENSE)
+  proof by bv
+
+law cli_no_optimize_clears_optimize_preserves_others(baseFlags: U32, cliMin: Bool, cliOpt: Bool):
+  (specCliResolveFlags(baseFlags, cliMin, cliOpt, true) & FLAG_OPTIMIZE) == 0u32 &&
+  (((specCliResolveFlags(baseFlags, cliMin, cliOpt, true) & FLAG_MINIFY) != 0u32) ==
+   (cliMin || (baseFlags & FLAG_MINIFY) != 0u32)) &&
+  (specCliResolveFlags(baseFlags, cliMin, cliOpt, true) & FLAG_NO_POLYFILLS) == (baseFlags & FLAG_NO_POLYFILLS) &&
+  (specCliResolveFlags(baseFlags, cliMin, cliOpt, true) & FLAG_NO_LICENSE) == (baseFlags & FLAG_NO_LICENSE)
+  proof by bv
+
+law cli_optimize_only_and_bare_compile_exact(baseFlags: U32):
+  (specCliResolveFlags(baseFlags, false, true, false) & FLAG_OPTIMIZE) != 0u32 &&
+  (specCliResolveFlags(baseFlags, false, true, false) & FLAG_MINIFY) == (baseFlags & FLAG_MINIFY) &&
+  (specCliResolveFlags(baseFlags, false, true, false) & FLAG_NO_POLYFILLS) == (baseFlags & FLAG_NO_POLYFILLS) &&
+  (specCliResolveFlags(baseFlags, false, true, false) & FLAG_NO_LICENSE) == (baseFlags & FLAG_NO_LICENSE) &&
+  specCliResolveFlags(baseFlags, false, false, false) == baseFlags
+  proof by bv
+
+law range_op_tags_distinct():
+  RANGE_OP_NONE != RANGE_OP_GE && RANGE_OP_NONE != RANGE_OP_LE &&
+  RANGE_OP_NONE != RANGE_OP_LT && RANGE_OP_NONE != RANGE_OP_GT &&
+  RANGE_OP_GE != RANGE_OP_LE && RANGE_OP_GE != RANGE_OP_LT &&
+  RANGE_OP_GE != RANGE_OP_GT && RANGE_OP_LE != RANGE_OP_LT &&
+  RANGE_OP_LE != RANGE_OP_GT && RANGE_OP_LT != RANGE_OP_GT &&
+  RANGE_OP_NONE < 5u32 && RANGE_OP_GE < 5u32 && RANGE_OP_LE < 5u32 &&
+  RANGE_OP_LT < 5u32 && RANGE_OP_GT < 5u32
+  proof by decide
+
+law range_op_lowering_exact(op: U32, actual: U64, bound: U64):
+  !(op >= RANGE_OP_GE && op <= RANGE_OP_GT) ||
+  (specEvalLoweredRange(op, actual, bound) == specEvalRangeOp(op, actual, bound))
+  proof by bv
+
+law range_op_negate_involution_and_duality(op: U32, actual: U64, bound: U64):
+  !(op >= RANGE_OP_GE && op <= RANGE_OP_GT) ||
+  (rangeOpNegate(rangeOpNegate(op)) == op &&
+   rangeOpIsMin(rangeOpNegate(op)) == rangeOpIsMin(op) &&
+   rangeOpNeedsNot(rangeOpNegate(op)) == !rangeOpNeedsNot(op) &&
+   specEvalRangeOp(rangeOpNegate(op), actual, bound) == !specEvalRangeOp(op, actual, bound))
+  proof by bv
+
+law range_op_flip_involution_and_commutativity(op: U32, actual: U64, bound: U64):
+  !(op >= RANGE_OP_GE && op <= RANGE_OP_GT) ||
+  (rangeOpFlip(rangeOpFlip(op)) == op &&
+   rangeOpNeedsNot(rangeOpFlip(op)) == rangeOpNeedsNot(op) &&
+   rangeOpIsMin(rangeOpFlip(op)) == !rangeOpIsMin(op) &&
+   specEvalRangeOp(rangeOpFlip(op), actual, bound) == specEvalRangeOp(op, bound, actual))
+  proof by bv
+
+law range_op_encoding_bijective(op1: U32, op2: U32):
+  !(op1 >= RANGE_OP_GE && op1 <= RANGE_OP_GT && op2 >= RANGE_OP_GE && op2 <= RANGE_OP_GT) ||
+  ((rangeOpIsMin(op1) == rangeOpIsMin(op2) && rangeOpNeedsNot(op1) == rangeOpNeedsNot(op2)) == (op1 == op2))
+  proof by bv
+
+law mask_composite_tags_distinct():
+  MASK_COMP_OTHER != MASK_COMP_INTERSECT && MASK_COMP_OTHER != MASK_COMP_ADD &&
+  MASK_COMP_OTHER != MASK_COMP_SUBTRACT && MASK_COMP_OTHER != MASK_COMP_EXCLUDE &&
+  MASK_COMP_INTERSECT != MASK_COMP_ADD && MASK_COMP_INTERSECT != MASK_COMP_SUBTRACT &&
+  MASK_COMP_INTERSECT != MASK_COMP_EXCLUDE && MASK_COMP_ADD != MASK_COMP_SUBTRACT &&
+  MASK_COMP_ADD != MASK_COMP_EXCLUDE && MASK_COMP_SUBTRACT != MASK_COMP_EXCLUDE &&
+  WEBKIT_MASK_COMP_OTHER != WEBKIT_MASK_COMP_SOURCE_IN && WEBKIT_MASK_COMP_OTHER != WEBKIT_MASK_COMP_SOURCE_OVER &&
+  WEBKIT_MASK_COMP_OTHER != WEBKIT_MASK_COMP_SOURCE_OUT && WEBKIT_MASK_COMP_OTHER != WEBKIT_MASK_COMP_XOR &&
+  WEBKIT_MASK_COMP_SOURCE_IN != WEBKIT_MASK_COMP_SOURCE_OVER && WEBKIT_MASK_COMP_SOURCE_IN != WEBKIT_MASK_COMP_SOURCE_OUT &&
+  WEBKIT_MASK_COMP_SOURCE_IN != WEBKIT_MASK_COMP_XOR && WEBKIT_MASK_COMP_SOURCE_OVER != WEBKIT_MASK_COMP_SOURCE_OUT &&
+  WEBKIT_MASK_COMP_SOURCE_OVER != WEBKIT_MASK_COMP_XOR && WEBKIT_MASK_COMP_SOURCE_OUT != WEBKIT_MASK_COMP_XOR
+  proof by decide
+
+law mask_composite_mapping_bijective(stdTag: U32, wkTag: U32):
+  !(stdTag <= 4u32 && wkTag <= 4u32) ||
+  (mapMaskCompositeTag(stdTag) <= 4u32 &&
+   specWebkitToStdMaskComp(mapMaskCompositeTag(stdTag)) == stdTag &&
+   mapMaskCompositeTag(specWebkitToStdMaskComp(wkTag)) == wkTag &&
+   ((mapMaskCompositeTag(stdTag) == WEBKIT_MASK_COMP_OTHER) == (stdTag == MASK_COMP_OTHER)))
+  proof by bv
+
+law hex_pair_equal_equivalence_and_case_invariant(a: U8, b: U8):
+  (hexPairEqual(a, b) == hexPairEqual(b, a)) &&
+  (hexPairEqual(a, b) == (isHexDigit(a) && isHexDigit(b) && hexVal(a) == hexVal(b))) &&
+  (hexPairEqual(lowerByte(a), lowerByte(b)) == hexPairEqual(a, b))
+  proof by bv
+
+law hex_pair_shorten_preserves_byte_exact(a: U8, b: U8):
+  hexPairEqual(a, b) ==
+  (isHexDigit(a) && isHexDigit(b) &&
+   isHexDigit(lowerByte(a)) && !isAsciiUpper(lowerByte(a)) &&
+   specHexByte(a, b) == specHexByte(lowerByte(a), lowerByte(a)) &&
+   specHexByte(a, b) == hexVal(a) * 17u64)
+  proof by bv
+
+law hex_shorten6_lossless_rgb(r1: U8, r2: U8, g1: U8, g2: U8, b1: U8, b2: U8):
+  canShortenHex6(r1, r2, g1, g2, b1, b2) ==
+  (isHexDigit(r1) && isHexDigit(r2) &&
+   isHexDigit(g1) && isHexDigit(g2) &&
+   isHexDigit(b1) && isHexDigit(b2) &&
+   specHexByte(r1, r2) == specHexByte(lowerByte(r1), lowerByte(r1)) &&
+   specHexByte(g1, g2) == specHexByte(lowerByte(g1), lowerByte(g1)) &&
+   specHexByte(b1, b2) == specHexByte(lowerByte(b1), lowerByte(b1)))
+  proof by bv
+
+law hex_shorten8_lossless_rgba(r1: U8, r2: U8, g1: U8, g2: U8, b1: U8, b2: U8, a1: U8, a2: U8):
+  canShortenHex8(r1, r2, g1, g2, b1, b2, a1, a2) ==
+  (canShortenHex6(r1, r2, g1, g2, b1, b2) &&
+   isHexDigit(a1) && isHexDigit(a2) &&
+   specHexByte(a1, a2) == specHexByte(lowerByte(a1), lowerByte(a1)))
+  proof by bv
+
+law hex_shorten_roundtrip_all_nibbles(r: U8, g: U8, b: U8, a: U8):
+  canShortenHex6(
+    specHexChar(r & 15u8), specHexChar(r & 15u8),
+    specHexChar(g & 15u8), specHexChar(g & 15u8),
+    specHexChar(b & 15u8), specHexChar(b & 15u8),
+  ) &&
+  canShortenHex8(
+    specHexChar(r & 15u8), specHexChar(r & 15u8),
+    specHexChar(g & 15u8), specHexChar(g & 15u8),
+    specHexChar(b & 15u8), specHexChar(b & 15u8),
+    specHexChar(a & 15u8), specHexChar(a & 15u8),
+  ) &&
+  specHexByte(specHexChar(r & 15u8), specHexChar(r & 15u8)) == (r & 15u8).toU64() * 17u64
+  proof by bv
+
+law number_delim_disjoint_alnum_dot_sign(c: U8):
+  !(isNumberDelimByte(c) && (isAsciiAlnum(c) || c == 46u8 || c == 45u8 || c == 43u8))
+  proof by bv
+
+law strip_leading_zero_rejects_digits_letters_dots(prev: U8, prevPrev: U8):
+  !(isAsciiAlnum(prev) || prev == 46u8) ||
+  !canStripLeadingZero(prev, prevPrev)
+  proof by bv
+
+law strip_leading_zero_signed_requires_delim(prev: U8, prevPrev: U8):
+  !(prev == 45u8 || prev == 43u8) ||
+  (canStripLeadingZero(prev, prevPrev) == isNumberDelimByte(prevPrev))
   proof by bv
