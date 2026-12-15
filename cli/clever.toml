@@ -1,0 +1,5 @@
+[package]
+name = "tailwindcss_cli"
+
+[deps]
+tailwindcss = { path = ".." }

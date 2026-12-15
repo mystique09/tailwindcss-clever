@@ -1,0 +1,156 @@
+package tailwindcss_cli
+
+import tailwindcss.*
+
+// 100% Pure-CleverLang CLI for tailwindcss-clever (using capability-safe `main(io: Io)`).
+// Run via: clever run cli/main.clvr main --root <dir> -- -i input.css -c index.html -o out.css
+
+private fun readWholeFile(fs: &mut Fs, path: &String): String? {
+  val pb = path.utf8
+  val h = fs.open(pb, 0u64)
+  if (h == 0u64) { return null }
+  var out = Bytes()
+  var chunk = Bytes.zeros(8192u64)
+  var guard = 100000u64
+  while (guard > 0u64) decreases (guard) {
+    guard = guard - 1u64
+    val n = fs.read(h, chunk)
+    if (n == 0u64 || n == fsFail) { break }
+    out.append(chunk.sub(0u64, n))
+  }
+  val _c = fs.close(h)
+  bytesToStringLossy(out)
+}
+
+private fun writeWholeFile(fs: &mut Fs, path: &String, text: &String): Bool {
+  val pb = path.utf8
+  val h = fs.open(pb, 1u64)
+  if (h == 0u64) { return false }
+  val b = text.utf8
+  var off = 0u64
+  while (off < b.len) decreases (b.len - off) {
+    val n = fs.write(h, b.sub(off, b.len - off))
+    if (n == 0u64 || n == fsFail) {
+      val _c = fs.close(h)
+      return false
+    }
+    off = off + n
+  }
+  val _c = fs.close(h)
+  true
+}
+
+fun main(io: Io) {
+  val (out, err, _, fs, _, _, _, args) = io
+  var vout = out
+  var verr = err
+  var vfs = fs
+
+  var inputPath = ""
+  var outputPath = ""
+  var contentPaths = Buf<String>()
+  var contentInline = ""
+  var flags = 0u32
+  var runTests = false
+  var scanOnly = false
+
+  var i = 0u64
+  val argc = args.len()
+  while (i < argc) decreases (argc - i) {
+    val a = String.fromUtf8(args.bytes(i)) ?: ""
+    if ((a == "-i" || a == "--input") && i + 1u64 < argc) {
+      inputPath = String.fromUtf8(args.bytes(i + 1u64)) ?: ""
+      i = i + 2u64
+    } else if ((a == "-o" || a == "--output") && i + 1u64 < argc) {
+      outputPath = String.fromUtf8(args.bytes(i + 1u64)) ?: ""
+      i = i + 2u64
+    } else if ((a == "-c" || a == "--content") && i + 1u64 < argc) {
+      contentPaths.push(String.fromUtf8(args.bytes(i + 1u64)) ?: "")
+      i = i + 2u64
+    } else if (a == "--content-str" && i + 1u64 < argc) {
+      contentInline = String.fromUtf8(args.bytes(i + 1u64)) ?: ""
+      i = i + 2u64
+    } else if (a == "-m" || a == "--minify") {
+      flags = flags | FLAG_MINIFY
+      i = i + 1u64
+    } else if (a == "--no-polyfills") {
+      flags = flags | FLAG_NO_POLYFILLS
+      i = i + 1u64
+    } else if (a == "--no-license") {
+      flags = flags | FLAG_NO_LICENSE
+      i = i + 1u64
+    } else if (a == "--scan-only") {
+      scanOnly = true
+      i = i + 1u64
+    } else if (a == "--test") {
+      runTests = true
+      i = i + 1u64
+    } else if (a == "-v" || a == "--version") {
+      vout.println("tailwindcss-clever 4.1.18")
+      return
+    } else {
+      i = i + 1u64
+    }
+  }
+
+  if (runTests) {
+    var rep = Bytes()
+    val fails = twRunSelfTests(rep)
+    vout.write(rep)
+    if (fails != 0u64) {
+      verr.println("Self-tests failed: ${fails} failure(s)")
+    }
+    return
+  }
+
+  val cssText = if (inputPath.len > 0u64) {
+    val loaded = readWholeFile(vfs, inputPath)
+    if (loaded == null) {
+      verr.println("error: could not read input CSS file: ${inputPath}")
+      return
+    }
+    loaded
+  } else {
+    "@import \"tailwindcss\";\n"
+  }
+
+  var allContent = strBuf()
+  if (contentInline.len > 0u64) {
+    allContent.pushStr(contentInline)
+    allContent.pushByte(10u8)
+  }
+  for (ci in 0u64 until contentPaths.len) {
+    val loaded = readWholeFile(vfs, contentPaths[ci])
+    if (loaded != null) {
+      allContent.pushStr(loaded)
+      allContent.pushByte(10u8)
+    }
+  }
+  val contentStr = allContent.intoString()
+
+  if (scanOnly) {
+    val cands = extractCandidates(contentStr)
+    for (k in 0u64 until cands.len) {
+      vout.println(cands[k])
+    }
+    return
+  }
+
+  val res = compileTailwindFromContent(cssText, contentStr, flags)
+  when (res) {
+    is Ok -> {
+      val outCss = res.value.share()
+      if (outputPath.len > 0u64) {
+        if (!writeWholeFile(vfs, outputPath, outCss)) {
+          verr.println("error: could not write output CSS file: ${outputPath}")
+        }
+      } else {
+        vout.print(outCss.utf8)
+      }
+    }
+    is Err -> {
+      val errMsg = res.error.share()
+      verr.println("error: ${errMsg}")
+    }
+  }
+}
