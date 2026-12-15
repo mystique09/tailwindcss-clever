@@ -8,7 +8,8 @@ package tailwindcss
 // ---- Static Utility Name Table (Visual & Typography) ----
 
 fun isVisualStaticUtility(s: &String): Bool {
-  if (strStartsWith(s, "bg-blend-") || strStartsWith(s, "mix-blend-")) { return true }
+  if (strStartsWith(s, "bg-blend-") && isBlendMode(strSlice(s, 9u64, s.len), false)) { return true }
+  if (strStartsWith(s, "mix-blend-") && isBlendMode(strSlice(s, 10u64, s.len), true)) { return true }
   if (inWordList(s, "|border-solid|border-dashed|border-dotted|border-double|border-hidden|border-none|divide-x-reverse|divide-y-reverse|divide-solid|divide-dashed|divide-dotted|divide-double|divide-none|bg-auto|bg-cover|bg-contain|bg-fixed|bg-local|bg-scroll|bg-top|bg-top-left|bg-top-right|bg-bottom|bg-bottom-left|bg-bottom-right|bg-left|bg-right|bg-center|bg-left-top|bg-left-bottom|bg-right-top|bg-right-bottom|bg-repeat|bg-no-repeat|bg-repeat-x|bg-repeat-y|bg-repeat-round|bg-repeat-space|bg-none|via-none|bg-gradient-to-t|bg-gradient-to-tr|bg-gradient-to-r|bg-gradient-to-br|bg-gradient-to-b|bg-gradient-to-bl|bg-gradient-to-l|bg-gradient-to-tl|box-decoration-slice|box-decoration-clone|decoration-slice|decoration-clone|bg-clip-text|bg-clip-border|bg-clip-padding|bg-clip-content|bg-origin-border|bg-origin-padding|bg-origin-content|")) {
     return true
   }
@@ -95,6 +96,19 @@ private fun emitNumericVariant(arena: &mut AstArena, propName: String, propVal: 
   out
 }
 
+private fun maskRadialPosVal(k: &String): String? {
+  if (k == "top") { return "top" }
+  if (k == "top-left") { return "top left" }
+  if (k == "top-right") { return "top right" }
+  if (k == "bottom") { return "bottom" }
+  if (k == "bottom-left") { return "bottom left" }
+  if (k == "bottom-right") { return "bottom right" }
+  if (k == "left") { return "left" }
+  if (k == "right") { return "right" }
+  if (k == "center") { return "center" }
+  null
+}
+
 private fun emitMaskCompositeProps(arena: &mut AstArena): U64 {
   var props = Buf<U64>()
   props.push(arena.addPropertyAtRule("--tw-mask-linear", "linear-gradient(#fff, #fff)", null))
@@ -103,10 +117,52 @@ private fun emitMaskCompositeProps(arena: &mut AstArena): U64 {
   arena.addAtRoot(props)
 }
 
-private fun emitMaskCompositeImage(arena: &mut AstArena, out: &mut Buf<U64>) {
-  out.push(emitMaskCompositeProps(arena))
-  out.push(arena.addDecl("mask-image", "var(--tw-mask-linear), var(--tw-mask-radial), var(--tw-mask-conic)", false))
-  out.push(arena.addDecl("mask-composite", "intersect", false))
+private fun emitMaskEdgeProps(arena: &mut AstArena): U64 {
+  var props = Buf<U64>()
+  props.push(arena.addPropertyAtRule("--tw-mask-left", "linear-gradient(#fff, #fff)", null))
+  props.push(arena.addPropertyAtRule("--tw-mask-right", "linear-gradient(#fff, #fff)", null))
+  props.push(arena.addPropertyAtRule("--tw-mask-bottom", "linear-gradient(#fff, #fff)", null))
+  props.push(arena.addPropertyAtRule("--tw-mask-top", "linear-gradient(#fff, #fff)", null))
+  arena.addAtRoot(props)
+}
+
+private fun emitMaskLinearProps(arena: &mut AstArena): U64 {
+  var props = Buf<U64>()
+  props.push(arena.addPropertyAtRule("--tw-mask-linear-position", "0deg", null))
+  props.push(arena.addPropertyAtRule("--tw-mask-linear-from-position", "0%", null))
+  props.push(arena.addPropertyAtRule("--tw-mask-linear-to-position", "100%", null))
+  props.push(arena.addPropertyAtRule("--tw-mask-linear-from-color", "black", null))
+  props.push(arena.addPropertyAtRule("--tw-mask-linear-to-color", "transparent", null))
+  arena.addAtRoot(props)
+}
+
+private fun emitMaskRadialProps(arena: &mut AstArena): U64 {
+  var props = Buf<U64>()
+  props.push(arena.addPropertyAtRule("--tw-mask-radial-from-position", "0%", null))
+  props.push(arena.addPropertyAtRule("--tw-mask-radial-to-position", "100%", null))
+  props.push(arena.addPropertyAtRule("--tw-mask-radial-from-color", "black", null))
+  props.push(arena.addPropertyAtRule("--tw-mask-radial-to-color", "transparent", null))
+  props.push(arena.addPropertyAtRule("--tw-mask-radial-shape", "ellipse", null))
+  props.push(arena.addPropertyAtRule("--tw-mask-radial-size", "farthest-corner", null))
+  props.push(arena.addPropertyAtRule("--tw-mask-radial-position", "center", null))
+  arena.addAtRoot(props)
+}
+
+private fun emitMaskConicProps(arena: &mut AstArena): U64 {
+  var props = Buf<U64>()
+  props.push(arena.addPropertyAtRule("--tw-mask-conic-position", "0deg", null))
+  props.push(arena.addPropertyAtRule("--tw-mask-conic-from-position", "0%", null))
+  props.push(arena.addPropertyAtRule("--tw-mask-conic-to-position", "100%", null))
+  props.push(arena.addPropertyAtRule("--tw-mask-conic-from-color", "black", null))
+  props.push(arena.addPropertyAtRule("--tw-mask-conic-to-color", "transparent", null))
+  arena.addAtRoot(props)
+}
+
+private fun emitTextShadowProps(arena: &mut AstArena): U64 {
+  var props = Buf<U64>()
+  props.push(arena.addPropertyAtRule("--tw-text-shadow-color", null, null))
+  props.push(arena.addPropertyAtRule("--tw-text-shadow-alpha", "100%", "<percentage>"))
+  arena.addAtRoot(props)
 }
 
 // ---- Visual & Typography Static Compilation ----
@@ -155,11 +211,7 @@ fun compileVisualStatic(s: &String, theme: &Theme, arena: &mut AstArena): Buf<U6
     val dir = gradientDirFor(strSlice(s, 12u64, s.len))
     if (dir != null) {
       val d = dir
-      var out = Buf<U64>()
-      out.push(emitGradientStopProperties(arena))
-      out.push(arena.addDecl("--tw-gradient-position", "${d} in oklab", false))
-      out.push(arena.addDecl("background-image", "linear-gradient(var(--tw-gradient-stops))", false))
-      return out
+      return decl2(arena, "--tw-gradient-position", "${d} in oklab", "background-image", "linear-gradient(var(--tw-gradient-stops))")
     }
   }
   if (strStartsWith(s, "bg-blend-")) {
@@ -208,25 +260,16 @@ fun compileVisualStatic(s: &String, theme: &Theme, arena: &mut AstArena): Buf<U6
   if (strStartsWith(s, "mask-clip-")) { return decl1(arena, "mask-clip", "${strSlice(s, 10u64, s.len)}-box") }
   if (strStartsWith(s, "mask-origin-")) { return decl1(arena, "mask-origin", "${strSlice(s, 12u64, s.len)}-box") }
   if (s == "mask-circle" || s == "mask-ellipse") {
-    var out = Buf<U64>()
-    out.push(arena.addAtRootProperty("--tw-mask-radial-shape", "ellipse", null))
-    out.push(arena.addDecl("--tw-mask-radial-shape", strSlice(s, 5u64, s.len), false))
-    return out
+    return decl1(arena, "--tw-mask-radial-shape", strSlice(s, 5u64, s.len))
   }
   if (s == "mask-radial-closest-side" || s == "mask-radial-closest-corner" ||
       s == "mask-radial-farthest-side" || s == "mask-radial-farthest-corner") {
-    var out = Buf<U64>()
-    out.push(arena.addAtRootProperty("--tw-mask-radial-size", "farthest-corner", null))
-    out.push(arena.addDecl("--tw-mask-radial-size", strSlice(s, 12u64, s.len), false))
-    return out
+    return decl1(arena, "--tw-mask-radial-size", strSlice(s, 12u64, s.len))
   }
   if (strStartsWith(s, "mask-radial-at-")) {
-    val pv = posKeywordVal(strSlice(s, 15u64, s.len))
+    val pv = maskRadialPosVal(strSlice(s, 15u64, s.len))
     if (pv != null) {
-      var out = Buf<U64>()
-      out.push(arena.addAtRootProperty("--tw-mask-radial-position", "center", null))
-      out.push(arena.addDecl("--tw-mask-radial-position", pv, false))
-      return out
+      return decl1(arena, "--tw-mask-radial-position", pv)
     }
   }
   if (strStartsWith(s, "mask-")) {
@@ -301,7 +344,7 @@ fun compileVisualStatic(s: &String, theme: &Theme, arena: &mut AstArena): Buf<U6
   if (s == "diagonal-fractions" || s == "stacked-fractions") { return emitNumericVariant(arena, "--tw-numeric-fraction", s.share()) }
   if (s == "text-shadow-initial") {
     var out = Buf<U64>()
-    out.push(arena.addAtRootProperty("--tw-text-shadow-color", null, null))
+    out.push(emitTextShadowProps(arena))
     out.push(arena.addDecl("--tw-text-shadow-color", "initial", false))
     return out
   }
@@ -376,19 +419,19 @@ fun compileVisualFunctional(cand: &Candidate, theme: &Theme, arena: &mut AstAren
   val cv = cand.value.share()
   val mod = cand.modifier.share()
 
-  // Border Radius (all 15 roots)
+  // Border Radius (all 15 roots) — resolve `--radius-*` from theme BEFORE static fallbacks (`none`/`full`)!
   if (!neg && strStartsWith(base, "rounded")) {
     if (mod.kind != ModKind.None) { return null }
     val rv = if (cv.kind == CandValKind.None) {
       theme.resolveOne(null, "--radius") ?: return null
     } else if (cv.kind == CandValKind.Arbitrary) {
       cv.value.share()
-    } else if (cv.value == "none") {
-      "0"
-    } else if (cv.value == "full") {
-      "calc(infinity * 1px)"
     } else {
-      theme.resolveOne(cv.value.share(), "--radius") ?: return null
+      val th = theme.resolveOne(cv.value.share(), "--radius")
+      if (th != null) { th }
+      else if (cv.value == "none") { "0" }
+      else if (cv.value == "full") { "calc(infinity * 1px)" }
+      else { return null }
     }
     return emitRounded(arena, base, rv)
   }
@@ -400,7 +443,7 @@ fun compileVisualFunctional(cand: &Candidate, theme: &Theme, arena: &mut AstAren
     val widthProp = bside.widthProp.share()
     if (cv.kind == CandValKind.None) {
       if (mod.kind != ModKind.None) { return null }
-      val defW = theme.resolveOne(null, "--default-border-width") ?: "1px"
+      val defW = theme.resolveValueOne(null, "--default-border-width") ?: "1px"
       var out = Buf<U64>()
       out.push(arena.addAtRootProperty("--tw-border-style", "solid", null))
       out.push(arena.addDecl(styleProp, "var(--tw-border-style)", false))
@@ -447,7 +490,7 @@ fun compileVisualFunctional(cand: &Candidate, theme: &Theme, arena: &mut AstAren
   if (!neg && (base == "divide-x" || base == "divide-y")) {
     if (mod.kind != ModKind.None) { return null }
     val wv = if (cv.kind == CandValKind.None) {
-      theme.resolveOne(null, "--default-border-width") ?: "1px"
+      theme.resolveValueOne(null, "--default-border-width") ?: "1px"
     } else if (cv.kind == CandValKind.Arbitrary) {
       cv.value.share()
     } else {
@@ -456,12 +499,9 @@ fun compileVisualFunctional(cand: &Candidate, theme: &Theme, arena: &mut AstAren
     }
     val isY = base == "divide-y"
     val revVar = if (isY) { "--tw-divide-y-reverse" } else { "--tw-divide-x-reverse" }
-    var props = Buf<U64>()
-    props.push(arena.addPropertyAtRule(revVar.share(), "0", null))
-    props.push(arena.addPropertyAtRule("--tw-border-style", "solid", null))
     var inner = Buf<U64>()
-    inner.push(arena.addAtRoot(props))
     inner.push(arena.addDecl("--tw-sort", if (isY) { "divide-y-width" } else { "divide-x-width" }, false))
+    inner.push(arena.addAtRootProperty("--tw-border-style", "solid", null))
     inner.push(arena.addDecl(revVar.share(), "0", false))
     if (isY) {
       inner.push(arena.addDecl("border-bottom-style", "var(--tw-border-style)", false))
@@ -474,6 +514,7 @@ fun compileVisualFunctional(cand: &Candidate, theme: &Theme, arena: &mut AstAren
       inner.push(arena.addDecl("border-inline-end-width", "calc(${wv} * calc(1 - var(${revVar})))", false))
     }
     var out = Buf<U64>()
+    out.push(arena.addAtRootProperty(revVar, "0", null))
     out.push(arena.addRule(":where(& > :not(:last-child))", inner))
     return out
   }
@@ -526,19 +567,14 @@ fun compileVisualFunctional(cand: &Candidate, theme: &Theme, arena: &mut AstAren
         if (neg) { return null }
         cv.value.share()
       }
-      var out = Buf<U64>()
-      out.push(emitGradientStopProperties(arena))
-      out.push(arena.addDecl("--tw-gradient-position", v.share(), false))
-      out.push(arena.addDecl("background-image", "linear-gradient(var(--tw-gradient-stops, ${v}))", false))
-      return out
+      return decl2(arena, "--tw-gradient-position", v.share(), "background-image", "linear-gradient(var(--tw-gradient-stops,${v}))")
     }
     val dirVal = if (!neg) { gradientDirFor(cv.value) } else { null }
     val posBase = if (dirVal != null) { dirVal }
-      else if (isNonNegInt(cv.value)) { if (neg) { "-${cv.value}deg" } else { "${cv.value}deg" } }
+      else if (isNonNegInt(cv.value)) { if (neg) { "calc(${cv.value}deg * -1)" } else { "${cv.value}deg" } }
       else { return null }
     val interp = gradientInterpolation(mod)
     var out = Buf<U64>()
-    out.push(emitGradientStopProperties(arena))
     out.push(arena.addDecl("--tw-gradient-position", posBase.share(), false))
     var supBody = Buf<U64>()
     supBody.push(arena.addDecl("--tw-gradient-position", "${posBase} ${interp}", false))
@@ -547,47 +583,29 @@ fun compileVisualFunctional(cand: &Candidate, theme: &Theme, arena: &mut AstAren
     return out
   }
   if (base == "bg-conic") {
-    val interp = gradientInterpolation(mod)
-    if (cv.kind == CandValKind.None && !neg) {
-      var out = Buf<U64>()
-      out.push(emitGradientStopProperties(arena))
-      out.push(arena.addDecl("--tw-gradient-position", interp, false))
-      out.push(arena.addDecl("background-image", "conic-gradient(var(--tw-gradient-stops))", false))
-      return out
-    }
     if (cv.kind == CandValKind.Arbitrary) {
-      if (mod.kind != ModKind.None || neg) { return null }
-      var out = Buf<U64>()
-      out.push(emitGradientStopProperties(arena))
-      out.push(arena.addDecl("--tw-gradient-position", cv.value.share(), false))
-      out.push(arena.addDecl("background-image", "conic-gradient(var(--tw-gradient-stops, ${cv.value}))", false))
-      return out
+      if (mod.kind != ModKind.None) { return null }
+      val v = cv.value.share()
+      return decl2(arena, "--tw-gradient-position", v.share(), "background-image", "conic-gradient(var(--tw-gradient-stops,${v}))")
+    }
+    val interp = gradientInterpolation(mod)
+    if (cv.kind == CandValKind.None) {
+      return decl2(arena, "--tw-gradient-position", interp, "background-image", "conic-gradient(var(--tw-gradient-stops))")
     }
     if (cv.kind == CandValKind.Named && isNonNegInt(cv.value)) {
-      val ang = if (neg) { "-${cv.value}deg" } else { "${cv.value}deg" }
-      var out = Buf<U64>()
-      out.push(emitGradientStopProperties(arena))
-      out.push(arena.addDecl("--tw-gradient-position", "from ${ang} ${interp}", false))
-      out.push(arena.addDecl("background-image", "conic-gradient(var(--tw-gradient-stops))", false))
-      return out
+      val ang = if (neg) { "calc(${cv.value}deg * -1)" } else { "${cv.value}deg" }
+      return decl2(arena, "--tw-gradient-position", "from ${ang} ${interp}", "background-image", "conic-gradient(var(--tw-gradient-stops))")
     }
     return null
   }
   if (!neg && base == "bg-radial") {
     if (cv.kind == CandValKind.None) {
       val interp = gradientInterpolation(mod)
-      var out = Buf<U64>()
-      out.push(emitGradientStopProperties(arena))
-      out.push(arena.addDecl("--tw-gradient-position", interp, false))
-      out.push(arena.addDecl("background-image", "radial-gradient(var(--tw-gradient-stops))", false))
-      return out
+      return decl2(arena, "--tw-gradient-position", interp, "background-image", "radial-gradient(var(--tw-gradient-stops))")
     }
     if (cv.kind == CandValKind.Arbitrary && mod.kind == ModKind.None) {
-      var out = Buf<U64>()
-      out.push(emitGradientStopProperties(arena))
-      out.push(arena.addDecl("--tw-gradient-position", cv.value.share(), false))
-      out.push(arena.addDecl("background-image", "radial-gradient(var(--tw-gradient-stops, ${cv.value}))", false))
-      return out
+      val v = cv.value.share()
+      return decl2(arena, "--tw-gradient-position", v.share(), "background-image", "radial-gradient(var(--tw-gradient-stops,${v}))")
     }
     return null
   }
@@ -661,36 +679,37 @@ fun compileVisualFunctional(cand: &Candidate, theme: &Theme, arena: &mut AstAren
   }
   if (base == "mask-linear" || base == "mask-conic") {
     if (mod.kind != ModKind.None || cv.kind == CandValKind.None) { return null }
-    val kind = if (base == "mask-linear") { "linear" } else { "conic" }
+    val isLinear = base == "mask-linear"
+    val kind = if (isLinear) { "linear" } else { "conic" }
     val posVal = if (cv.kind == CandValKind.Arbitrary) { negateExpr(cv.value, neg) }
       else if (isNonNegInt(cv.value)) { if (neg) { "calc(1deg * -${cv.value})" } else { "calc(1deg * ${cv.value})" } }
       else { return null }
     var out = Buf<U64>()
-    emitMaskCompositeImage(arena, out)
-    out.push(arena.addAtRootProperty("--tw-mask-${kind}-position", "0deg", null))
-    out.push(arena.addAtRootProperty("--tw-mask-${kind}-from-position", "0%", null))
-    out.push(arena.addAtRootProperty("--tw-mask-${kind}-to-position", "100%", null))
-    out.push(arena.addAtRootProperty("--tw-mask-${kind}-from-color", "black", null))
-    out.push(arena.addAtRootProperty("--tw-mask-${kind}-to-color", "transparent", null))
-    out.push(arena.addDecl("--tw-mask-${kind}-position", posVal, false))
-    val gradExpr = if (kind == "linear") {
-      "linear-gradient(var(--tw-mask-linear-position), var(--tw-mask-linear-from-color) var(--tw-mask-linear-from-position), var(--tw-mask-linear-to-color) var(--tw-mask-linear-to-position))"
+    out.push(emitMaskCompositeProps(arena))
+    if (isLinear) { out.push(emitMaskLinearProps(arena)) } else { out.push(emitMaskConicProps(arena)) }
+    out.push(arena.addDecl("mask-image", "var(--tw-mask-linear), var(--tw-mask-radial), var(--tw-mask-conic)", false))
+    out.push(arena.addDecl("mask-composite", "intersect", false))
+    if (isLinear) {
+      out.push(arena.addDecl("--tw-mask-linear", "linear-gradient(var(--tw-mask-linear-stops, var(--tw-mask-linear-position)))", false))
     } else {
-      "conic-gradient(from var(--tw-mask-conic-position), var(--tw-mask-conic-from-color) var(--tw-mask-conic-from-position), var(--tw-mask-conic-to-color) var(--tw-mask-conic-to-position))"
+      out.push(arena.addDecl("--tw-mask-conic", "conic-gradient(var(--tw-mask-conic-stops, var(--tw-mask-conic-position)))", false))
     }
-    out.push(arena.addDecl("--tw-mask-${kind}", gradExpr, false))
+    out.push(arena.addDecl("--tw-mask-${kind}-position", posVal, false))
     return out
   }
-  if (!neg && (base == "mask-radial" || base == "mask-radial-at")) {
+  if (!neg && base == "mask-radial-at") {
+    if (mod.kind != ModKind.None || cv.kind != CandValKind.Arbitrary) { return null }
+    return decl1(arena, "--tw-mask-radial-position", cv.value.share())
+  }
+  if (!neg && base == "mask-radial") {
     if (mod.kind != ModKind.None || cv.kind != CandValKind.Arbitrary) { return null }
     var out = Buf<U64>()
-    if (base == "mask-radial") {
-      out.push(arena.addAtRootProperty("--tw-mask-radial-size", "farthest-corner", null))
-      out.push(arena.addDecl("--tw-mask-radial-size", cv.value.share(), false))
-    } else {
-      out.push(arena.addAtRootProperty("--tw-mask-radial-position", "center", null))
-      out.push(arena.addDecl("--tw-mask-radial-position", cv.value.share(), false))
-    }
+    out.push(emitMaskCompositeProps(arena))
+    out.push(emitMaskRadialProps(arena))
+    out.push(arena.addDecl("mask-image", "var(--tw-mask-linear), var(--tw-mask-radial), var(--tw-mask-conic)", false))
+    out.push(arena.addDecl("mask-composite", "intersect", false))
+    out.push(arena.addDecl("--tw-mask-radial", "radial-gradient(var(--tw-mask-radial-stops, var(--tw-mask-radial-size)))", false))
+    out.push(arena.addDecl("--tw-mask-radial-size", cv.value.share(), false))
     return out
   }
   if (!neg && strStartsWith(base, "mask-") && (strEndsWith(base, "-from") || strEndsWith(base, "-to"))) {
@@ -698,14 +717,18 @@ fun compileVisualFunctional(cand: &Candidate, theme: &Theme, arena: &mut AstAren
     val isFrom = strEndsWith(base, "-from")
     val stopKind = if (isFrom) { "from" } else { "to" }
     val stem = strSlice(base, 5u64, base.len - (if (isFrom) { 5u64 } else { 3u64 }))
-    // Resolve stop as color OR length/percentage/spacing
+    // Resolve stop as color OR length/percentage/spacing (exact upstream `maskStopUtility`)
     var isColor = false
     var resolved = ""
     if (cv.kind == CandValKind.Arbitrary) {
-      val dt = if (cv.dataType.len > 0u64) { cv.dataType.share() } else { inferDataType(cv.value, "color,length,percentage") ?: "length" }
+      val dt = if (cv.dataType.len > 0u64) { cv.dataType.share() } else { inferDataType(cv.value, "length,percentage,color") ?: "" }
       if (dt == "color") {
         isColor = true
         resolved = withModifierOpacity(cv.value, mod, theme) ?: return null
+      } else if (dt == "percentage") {
+        if (mod.kind != ModKind.None) { return null }
+        if (!strEndsWith(cv.value, "%") || !isNonNegInt(strSlice(cv.value, 0u64, cv.value.len - 1u64))) { return null }
+        resolved = cv.value.share()
       } else {
         if (mod.kind != ModKind.None) { return null }
         resolved = cv.value.share()
@@ -730,16 +753,34 @@ fun compileVisualFunctional(cand: &Candidate, theme: &Theme, arena: &mut AstAren
     }
     val propKind = if (isColor) { "color" } else { "position" }
     var out = Buf<U64>()
-    emitMaskCompositeImage(arena, out)
-    if (stem == "linear" || stem == "conic" || stem == "radial") {
-      out.push(arena.addDecl("--tw-mask-${stem}-${stopKind}-${propKind}", resolved, false))
-      if (stem == "radial") {
-        out.push(arena.addDecl("--tw-mask-radial", "radial-gradient(var(--tw-mask-radial-shape) var(--tw-mask-radial-size) at var(--tw-mask-radial-position), var(--tw-mask-radial-from-color) var(--tw-mask-radial-from-position), var(--tw-mask-radial-to-color) var(--tw-mask-radial-to-position))", false))
-      } else if (stem == "linear") {
-        out.push(arena.addDecl("--tw-mask-linear", "linear-gradient(var(--tw-mask-linear-position), var(--tw-mask-linear-from-color) var(--tw-mask-linear-from-position), var(--tw-mask-linear-to-color) var(--tw-mask-linear-to-position))", false))
-      } else {
-        out.push(arena.addDecl("--tw-mask-conic", "conic-gradient(from var(--tw-mask-conic-position), var(--tw-mask-conic-from-color) var(--tw-mask-conic-from-position), var(--tw-mask-conic-to-color) var(--tw-mask-conic-to-position))", false))
-      }
+    if (stem == "linear") {
+      out.push(emitMaskCompositeProps(arena))
+      out.push(emitMaskLinearProps(arena))
+      out.push(arena.addDecl("mask-image", "var(--tw-mask-linear), var(--tw-mask-radial), var(--tw-mask-conic)", false))
+      out.push(arena.addDecl("mask-composite", "intersect", false))
+      out.push(arena.addDecl("--tw-mask-linear-stops", "var(--tw-mask-linear-position), var(--tw-mask-linear-from-color) var(--tw-mask-linear-from-position), var(--tw-mask-linear-to-color) var(--tw-mask-linear-to-position)", false))
+      out.push(arena.addDecl("--tw-mask-linear", "linear-gradient(var(--tw-mask-linear-stops))", false))
+      out.push(arena.addDecl("--tw-mask-linear-${stopKind}-${propKind}", resolved, false))
+      return out
+    }
+    if (stem == "radial") {
+      out.push(emitMaskCompositeProps(arena))
+      out.push(emitMaskRadialProps(arena))
+      out.push(arena.addDecl("mask-image", "var(--tw-mask-linear), var(--tw-mask-radial), var(--tw-mask-conic)", false))
+      out.push(arena.addDecl("mask-composite", "intersect", false))
+      out.push(arena.addDecl("--tw-mask-radial-stops", "var(--tw-mask-radial-shape) var(--tw-mask-radial-size) at var(--tw-mask-radial-position), var(--tw-mask-radial-from-color) var(--tw-mask-radial-from-position), var(--tw-mask-radial-to-color) var(--tw-mask-radial-to-position)", false))
+      out.push(arena.addDecl("--tw-mask-radial", "radial-gradient(var(--tw-mask-radial-stops))", false))
+      out.push(arena.addDecl("--tw-mask-radial-${stopKind}-${propKind}", resolved, false))
+      return out
+    }
+    if (stem == "conic") {
+      out.push(emitMaskCompositeProps(arena))
+      out.push(emitMaskConicProps(arena))
+      out.push(arena.addDecl("mask-image", "var(--tw-mask-linear), var(--tw-mask-radial), var(--tw-mask-conic)", false))
+      out.push(arena.addDecl("mask-composite", "intersect", false))
+      out.push(arena.addDecl("--tw-mask-conic-stops", "from var(--tw-mask-conic-position), var(--tw-mask-conic-from-color) var(--tw-mask-conic-from-position), var(--tw-mask-conic-to-color) var(--tw-mask-conic-to-position)", false))
+      out.push(arena.addDecl("--tw-mask-conic", "conic-gradient(var(--tw-mask-conic-stops))", false))
+      out.push(arena.addDecl("--tw-mask-conic-${stopKind}-${propKind}", resolved, false))
       return out
     }
     // Edge masks: t, r, b, l, x, y
@@ -749,10 +790,20 @@ fun compileVisualFunctional(cand: &Candidate, theme: &Theme, arena: &mut AstAren
     if (stem == "b" || stem == "y") { sides.push("bottom") }
     if (stem == "l" || stem == "x") { sides.push("left") }
     if (sides.len == 0u64) { return null }
+    out.push(emitMaskCompositeProps(arena))
+    out.push(emitMaskEdgeProps(arena))
+    out.push(arena.addDecl("mask-image", "var(--tw-mask-linear), var(--tw-mask-radial), var(--tw-mask-conic)", false))
+    out.push(arena.addDecl("mask-composite", "intersect", false))
     out.push(arena.addDecl("--tw-mask-linear", "var(--tw-mask-left), var(--tw-mask-right), var(--tw-mask-bottom), var(--tw-mask-top)", false))
     for (si in 0u64 until sides.len) {
       val sd = sides[si].share()
       out.push(arena.addDecl("--tw-mask-${sd}", "linear-gradient(to ${sd}, var(--tw-mask-${sd}-from-color) var(--tw-mask-${sd}-from-position), var(--tw-mask-${sd}-to-color) var(--tw-mask-${sd}-to-position))", false))
+      var eprops = Buf<U64>()
+      eprops.push(arena.addPropertyAtRule("--tw-mask-${sd}-from-position", "0%", null))
+      eprops.push(arena.addPropertyAtRule("--tw-mask-${sd}-to-position", "100%", null))
+      eprops.push(arena.addPropertyAtRule("--tw-mask-${sd}-from-color", "black", null))
+      eprops.push(arena.addPropertyAtRule("--tw-mask-${sd}-to-color", "transparent", null))
+      out.push(arena.addAtRoot(eprops))
       out.push(arena.addDecl("--tw-mask-${sd}-${stopKind}-${propKind}", resolved.share(), false))
     }
     return out
@@ -783,12 +834,15 @@ fun compileVisualFunctional(cand: &Candidate, theme: &Theme, arena: &mut AstAren
     return decl1(arena, "stroke-width", sw)
   }
 
-  // Object position
+  // Object position (legacy `object-{left,right}-{top,bottom}` live solely as static utilities)
   if (!neg && base == "object") {
     if (mod.kind != ModKind.None || cv.kind == CandValKind.None) { return null }
     if (cv.kind == CandValKind.Arbitrary) { return decl1(arena, "object-position", cv.value.share()) }
     val th = theme.resolveOne(cv.value.share(), "--object-position")
     if (th != null) { return decl1(arena, "object-position", th) }
+    if (cv.value == "left-top" || cv.value == "left-bottom" || cv.value == "right-top" || cv.value == "right-bottom") {
+      return null
+    }
     val pv = posKeywordVal(cv.value) ?: return null
     return decl1(arena, "object-position", pv)
   }
@@ -872,10 +926,14 @@ fun compileVisualFunctional(cand: &Candidate, theme: &Theme, arena: &mut AstAren
       val col = withModifierOpacity(cv.value, mod, theme) ?: return null
       return decl1(arena, "text-decoration-color", col)
     }
-    if (mod.kind == ModKind.None) {
-      val thThick = theme.resolveOne(cv.value.share(), "--text-decoration-thickness")
-      if (thThick != null) { return decl1(arena, "text-decoration-thickness", thThick) }
-      if (isNonNegInt(cv.value)) { return decl1(arena, "text-decoration-thickness", "${cv.value}px") }
+    val thThick = theme.resolveOne(cv.value.share(), "--text-decoration-thickness")
+    if (thThick != null) {
+      if (mod.kind != ModKind.None) { return null }
+      return decl1(arena, "text-decoration-thickness", thThick)
+    }
+    if (isNonNegInt(cv.value)) {
+      if (mod.kind != ModKind.None) { return null }
+      return decl1(arena, "text-decoration-thickness", "${cv.value}px")
     }
     val col = resolveColorValue(cv, mod, theme, "--text-decoration-color", "--color", "") ?: return null
     return decl1(arena, "text-decoration-color", col)
@@ -883,19 +941,21 @@ fun compileVisualFunctional(cand: &Candidate, theme: &Theme, arena: &mut AstAren
   if (base == "underline-offset") {
     if (mod.kind != ModKind.None || cv.kind == CandValKind.None) { return null }
     if (cv.kind == CandValKind.Arbitrary) { return decl1(arena, "text-underline-offset", negateExpr(cv.value, neg)) }
-    if (!neg && cv.value == "auto") { return decl1(arena, "text-underline-offset", "auto") }
     val th = theme.resolveOne(cv.value.share(), "--text-underline-offset")
     if (th != null) { return decl1(arena, "text-underline-offset", negateExpr(th, neg)) }
     if (isNonNegInt(cv.value)) {
       val px = if (neg) { "calc(${cv.value}px * -1)" } else { "${cv.value}px" }
       return decl1(arena, "text-underline-offset", px)
     }
+    if (!neg && cv.value == "auto") { return decl1(arena, "text-underline-offset", "auto") }
     return null
   }
   if (!neg && base == "leading") {
     if (mod.kind != ModKind.None || cv.kind == CandValKind.None) { return null }
-    val lv = if (cv.kind == CandValKind.Named && cv.value == "none") { "1" }
-      else { resolveSpacingValue(cv, mod, theme, false, false, "--leading", "--spacing", "") ?: return null }
+    val lvOpt = resolveSpacingValue(cv, mod, theme, false, false, "--leading", "--spacing", "")
+    val lv = if (lvOpt != null) { lvOpt }
+      else if (cv.kind == CandValKind.Named && cv.value == "none") { "1" }
+      else { return null }
     var out = Buf<U64>()
     out.push(arena.addAtRootProperty("--tw-leading", null, null))
     out.push(arena.addDecl("--tw-leading", lv.share(), false))
@@ -922,7 +982,7 @@ fun compileVisualFunctional(cand: &Candidate, theme: &Theme, arena: &mut AstAren
     if (cv.kind == CandValKind.Arbitrary) {
       val dt = if (cv.dataType.len > 0u64) { cv.dataType.share() }
         else { inferDataType(cv.value, "color,length,percentage,absolute-size,relative-size") ?: "color" }
-      if (dt == "length" || dt == "percentage" || dt == "absolute-size" || dt == "relative-size") {
+      if (dt == "size" || dt == "length" || dt == "percentage" || dt == "absolute-size" || dt == "relative-size") {
         var out = Buf<U64>()
         out.push(arena.addDecl("font-size", cv.value.share(), false))
         if (mod.kind != ModKind.None) {
@@ -952,12 +1012,12 @@ fun compileVisualFunctional(cand: &Candidate, theme: &Theme, arena: &mut AstAren
     if (mod.kind != ModKind.None) {
       val lh = resolveLeadingModifier(mod, theme) ?: return null
       out.push(arena.addDecl("line-height", lh, false))
-    } else {
-      val defLh = rw.getExtra("--line-height")
-      if (defLh != null) {
-        val vLh = defLh
-        out.push(arena.addDecl("line-height", "var(--tw-leading, ${vLh})", false))
-      }
+      return out
+    }
+    val defLh = rw.getExtra("--line-height")
+    if (defLh != null) {
+      val vLh = defLh
+      out.push(arena.addDecl("line-height", "var(--tw-leading, ${vLh})", false))
     }
     val defLs = rw.getExtra("--letter-spacing")
     if (defLs != null) {
@@ -974,46 +1034,63 @@ fun compileVisualFunctional(cand: &Candidate, theme: &Theme, arena: &mut AstAren
 
   // `text-shadow`
   if (!neg && base == "text-shadow") {
-    var out = Buf<U64>()
-    var props = Buf<U64>()
-    props.push(arena.addPropertyAtRule("--tw-text-shadow-color", null, null))
-    props.push(arena.addPropertyAtRule("--tw-text-shadow-alpha", "100%", "<percentage>"))
-    out.push(arena.addAtRoot(props))
+    val alphaStr = parseShadowAlphaModifier(mod)
     if (cv.kind == CandValKind.None) {
       val defS = theme.resolveValueOne(null, "--text-shadow") ?: return null
-      val rew = replaceShadowColors(defS, "--tw-text-shadow-color", "--tw-text-shadow-alpha", false)
-      out.push(arena.addDecl("text-shadow", rew, false))
+      var out = Buf<U64>()
+      out.push(emitTextShadowProps(arena))
+      if (alphaStr.len > 0u64) {
+        out.push(arena.addDecl("--tw-text-shadow-alpha", alphaStr.share(), false))
+      }
+      emitAlphaReplacedShadow(arena, out, "text-shadow", defS, alphaStr, "--tw-text-shadow-color", "")
       return out
-    }
-    if (cv.kind == CandValKind.Named && cv.value == "none" && mod.kind == ModKind.None) {
-      return decl1(arena, "text-shadow", "none")
     }
     if (cv.kind == CandValKind.Arbitrary) {
       val dt = if (cv.dataType.len > 0u64) { cv.dataType.share() } else { inferDataType(cv.value, "color") ?: "" }
       if (dt == "color") {
         val col = withModifierOpacity(cv.value, mod, theme) ?: return null
+        var out = Buf<U64>()
+        out.push(emitTextShadowProps(arena))
         out.push(arena.addDecl("--tw-text-shadow-color", withAlpha(col, "var(--tw-text-shadow-alpha)"), false))
         return out
       }
-      val rew = replaceShadowColors(cv.value, "--tw-text-shadow-color", "--tw-text-shadow-alpha", false)
-      out.push(arena.addDecl("text-shadow", rew, false))
+      var out = Buf<U64>()
+      out.push(emitTextShadowProps(arena))
+      if (alphaStr.len > 0u64) {
+        out.push(arena.addDecl("--tw-text-shadow-alpha", alphaStr.share(), false))
+      }
+      emitAlphaReplacedShadow(arena, out, "text-shadow", cv.value, alphaStr, "--tw-text-shadow-color", "")
+      return out
+    }
+    if (cv.value == "none") {
+      if (mod.kind != ModKind.None) { return null }
+      var out = Buf<U64>()
+      out.push(emitTextShadowProps(arena))
+      out.push(arena.addDecl("text-shadow", "none", false))
+      return out
+    }
+    if (cv.value == "inherit") {
+      if (mod.kind != ModKind.None) { return null }
+      var out = Buf<U64>()
+      out.push(emitTextShadowProps(arena))
+      out.push(arena.addDecl("--tw-text-shadow-color", "inherit", false))
       return out
     }
     // Named: check `--text-shadow-*`, else color
     val thSh = theme.resolveValueOne(cv.value.share(), "--text-shadow")
     if (thSh != null) {
-      if (mod.kind != ModKind.None) {
-        val a = if (mod.kind == ModKind.Arbitrary) { mod.value.share() }
-          else if (isNonNegInt(mod.value)) { "${mod.value}%" }
-          else { return null }
-        out.push(arena.addDecl("--tw-text-shadow-alpha", a, false))
+      var out = Buf<U64>()
+      out.push(emitTextShadowProps(arena))
+      if (alphaStr.len > 0u64) {
+        out.push(arena.addDecl("--tw-text-shadow-alpha", alphaStr.share(), false))
       }
-      val rew = replaceShadowColors(thSh, "--tw-text-shadow-color", "--tw-text-shadow-alpha", false)
-      out.push(arena.addDecl("text-shadow", rew, false))
+      emitAlphaReplacedShadow(arena, out, "text-shadow", thSh, alphaStr, "--tw-text-shadow-color", "")
       return out
     }
     val col = resolveColorValue(cv, mod, theme, "--text-shadow-color", "--color", "") ?: return null
-    out.push(arena.addDecl("--tw-text-shadow-color", col, false))
+    var out = Buf<U64>()
+    out.push(emitTextShadowProps(arena))
+    out.push(arena.addDecl("--tw-text-shadow-color", withAlpha(col, "var(--tw-text-shadow-alpha)"), false))
     return out
   }
 

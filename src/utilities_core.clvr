@@ -9,27 +9,60 @@ package tailwindcss
 
 // ---- Color & Opacity Helpers (`Q`, `X`, `te`) ----
 
-// Format a numeric opacity like "0.5" -> "50%", "0.25" -> "25%", "1" -> "100%", or pass through raw
+// Format a numeric opacity like "0.5" -> "50%", ".5" -> "50%", "0.125" -> "12.5%", "1" -> "100%",
+// or pass through non-numeric values like "50%" / "var(--alpha)" unchanged.
 fun formatAlphaValue(alpha: &String): String {
-  if (alpha == "1" || alpha == "1.0" || alpha == "100%") { return "100%" }
-  if (alpha == "0" || alpha == "0.0") { return "0%" }
-  if (strStartsWith(alpha, "0.") && alpha.len <= 5u64) {
-    // Convert 0.5 -> 50%, 0.05 -> 5%, 0.25 -> 25%, 0.125 -> 12.5%
-    val frac = strSlice(alpha, 2u64, alpha.len)
-    val mag = parseU64Dec(frac)
-    if (mag != null) {
-      val m = mag
-      if (frac.len == 1u64) { return "${m * 10u64}%" }
-      if (frac.len == 2u64) { return "${m}%" }
-      if (frac.len == 3u64) {
-        val whole = m / 10u64
-        val rem = m % 10u64
-        if (rem == 0u64) { return "${whole}%" }
-        return "${whole}.${rem}%"
-      }
+  val trimmed = strTrim(alpha)
+  val b = trimmed.utf8
+  val n = b.len
+  if (n == 0u64) { return alpha.share() }
+  var neg = false
+  var i = 0u64
+  if (b[0] == 45u8) { neg = true; i = 1u64 }
+  else if (b[0] == 43u8) { i = 1u64 }
+  var digits = Bytes()
+  var dotPos = 0u64
+  var seenDot = false
+  var hasDigit = false
+  while (i < n) decreases (n - i) {
+    val c = b[i]
+    if (isAsciiDigit(c)) {
+      digits.push(c)
+      hasDigit = true
+      if (!seenDot) { dotPos = dotPos + 1u64 }
+    } else if (c == 46u8 && !seenDot) {
+      seenDot = true
+    } else {
+      return alpha.share()
     }
+    i = i + 1u64
   }
-  alpha.share()
+  if (!hasDigit) { return alpha.share() }
+  // Multiply by 100 by shifting decimal point 2 places to the right
+  val newDot = dotPos + 2u64
+  while (digits.len < newDot) decreases (newDot - digits.len) {
+    digits.push(48u8)
+  }
+  // Find integer part [intStart .. newDot) skipping leading zeros
+  var intStart = 0u64
+  while (intStart + 1u64 < newDot && digits[intStart] == 48u8) decreases (newDot - intStart) {
+    intStart = intStart + 1u64
+  }
+  // Find fractional part [newDot .. fracEnd) trimming trailing zeros
+  var fracEnd = digits.len
+  while (fracEnd > newDot && digits[fracEnd - 1u64] == 48u8) decreases (fracEnd - newDot) {
+    fracEnd = fracEnd - 1u64
+  }
+  val isZero = (intStart + 1u64 == newDot && digits[intStart] == 48u8 && fracEnd == newDot)
+  var out = strBufCap(digits.len + 4u64)
+  if (neg && !isZero) { out.pushByte(45u8) }
+  for (k in intStart until newDot) { out.pushByte(digits[k]) }
+  if (fracEnd > newDot) {
+    out.pushByte(46u8)
+    for (k in newDot until fracEnd) { out.pushByte(digits[k]) }
+  }
+  out.pushByte(37u8)
+  out.intoString()
 }
 
 fun withAlpha(color: &String, alphaOpt: String?): String {
@@ -37,6 +70,19 @@ fun withAlpha(color: &String, alphaOpt: String?): String {
   val alpha = formatAlphaValue(alphaRaw)
   if (alpha == "100%") { return color.share() }
   "color-mix(in oklab, ${color} ${alpha}, transparent)"
+}
+
+fun replaceAlpha(color: &String, alphaRaw: &String): String {
+  val alpha = formatAlphaValue(alphaRaw)
+  "oklab(from ${color} l a b / ${alpha})"
+}
+
+fun parseShadowAlphaModifier(mod: &CandModifier): String {
+  when (mod.kind) {
+    ModKind.None -> ""
+    ModKind.Arbitrary -> mod.value.share()
+    ModKind.Named -> if (isNonNegInt(mod.value)) { "${mod.value}%" } else { "" }
+  }
 }
 
 fun withModifierOpacity(color: &String, mod: &CandModifier, theme: &Theme): String? {
@@ -181,35 +227,38 @@ fun decl4(
   out
 }
 
-// ---- Shadow Color Rewriting (`Je`) ----
+// ---- Shadow Color Rewriting (`Je`, `alphaReplacedShadowProperties`, `alphaReplacedDropShadowProperties`) ----
 
+// Matches upstream `LENGTH = /^-?(\d+|\.\d+)(.*?)$/`
 private fun isShadowLengthLike(tok: &String): Bool {
   val b = tok.utf8
   if (b.len == 0u64) { return false }
   val c0 = b[0]
   if (c0 == 45u8) {
-    return b.len >= 2u64 && (isAsciiDigit(b[1]) || b[1] == 46u8)
+    if (b.len < 2u64) { return false }
+    return isAsciiDigit(b[1]) || (b[1] == 46u8 && b.len >= 3u64 && isAsciiDigit(b[2]))
   }
-  isAsciiDigit(c0) || c0 == 46u8
+  isAsciiDigit(c0) || (c0 == 46u8 && b.len >= 2u64 && isAsciiDigit(b[1]))
 }
 
-// Replace (or inject) the color token in each comma-separated shadow layer with `varName` (using color fallback)
-fun replaceShadowColors(shadowVal: &String, colorVar: &String, alphaVar: &String, isInsetForce: Bool): String {
+private fun replaceShadowColorsMode(
+  shadowVal: &String,
+  colorVar: &String,
+  alphaStr: &String,
+  requiresFallback: &mut Bool,
+): String {
   val layers = segment(shadowVal, 44u8)
   var outParts = Buf<String>()
   for (li in 0u64 until layers.len) {
     val layer = strTrim(layers[li])
     val toks = segment(layer, 32u8)
-    var hasInset = false
     var lenCount = 0u64
     var colorTok = ""
     for (ti in 0u64 until toks.len) {
       val t = strTrim(toks[ti])
       if (t.len > 0u64) {
-        if (t == "inset") {
-          hasInset = true
-        } else if (t == "inherit" || t == "initial" || t == "revert" || t == "unset") {
-          // keyword
+        if (t == "inset" || t == "inherit" || t == "initial" || t == "revert" || t == "unset") {
+          // shadow keyword
         } else if (isShadowLengthLike(t)) {
           lenCount = lenCount + 1u64
         } else if (colorTok.len == 0u64) {
@@ -220,23 +269,109 @@ fun replaceShadowColors(shadowVal: &String, colorVar: &String, alphaVar: &String
     var rebuilt = layer.share()
     if (lenCount >= 2u64) {
       val origColor = if (colorTok.len > 0u64) { colorTok.share() } else { "currentcolor" }
-      val replacement = if (alphaVar.len > 0u64) {
-        "var(${colorVar}, ${origColor})"
+      val innerColor = if (alphaStr.len == 0u64) {
+        origColor
+      } else if (strStartsWith(origColor, "current")) {
+        withAlpha(origColor, alphaStr.share())
       } else {
-        "var(${colorVar}, ${origColor})"
+        if (strStartsWith(origColor, "var(") || strStartsWith(alphaStr, "var(")) {
+          requiresFallback = true
+        }
+        replaceAlpha(origColor, alphaStr)
       }
+      val replacement = "var(${colorVar}, ${innerColor})"
       if (colorTok.len > 0u64) {
         rebuilt = strReplaceFirst(layer, colorTok, replacement)
       } else {
         rebuilt = "${layer} ${replacement}"
       }
-      if (isInsetForce && !hasInset) {
-        rebuilt = "inset ${rebuilt}"
-      }
     }
     outParts.push(rebuilt)
   }
   strJoin(outParts, ", ")
+}
+
+private fun applyShadowPrefix(x: &String, prefix: &String): String {
+  if (prefix.len == 0u64) { return x.share() }
+  val segs = segment(x, 44u8)
+  var parts = Buf<String>()
+  for (i in 0u64 until segs.len) {
+    val s = segs[i].share()
+    parts.push("${prefix}${s}")
+  }
+  strJoin(parts, ",")
+}
+
+// Replace (or inject) the color token in each comma-separated shadow layer with `varName`
+fun replaceShadowColors(shadowVal: &String, colorVar: &String, alphaVar: &String, isInsetForce: Bool): String {
+  var dummy = false
+  val rew = replaceShadowColorsMode(shadowVal, colorVar, "", dummy)
+  if (isInsetForce) { applyShadowPrefix(rew, "inset ") } else { rew }
+}
+
+fun emitAlphaReplacedShadow(
+  arena: &mut AstArena,
+  out: &mut Buf<U64>,
+  prop: String,
+  value: &String,
+  alphaStr: &String,
+  colorVar: &String,
+  prefix: &String,
+) {
+  var reqFb = false
+  val replaced = replaceShadowColorsMode(value, colorVar, alphaStr, reqFb)
+  if (reqFb) {
+    var dummy = false
+    val fb = replaceShadowColorsMode(value, colorVar, "", dummy)
+    out.push(arena.addDecl(prop.share(), applyShadowPrefix(fb, prefix), false))
+    var supBody = Buf<U64>()
+    supBody.push(arena.addDecl(prop, applyShadowPrefix(replaced, prefix), false))
+    out.push(arena.addAtRule("@supports", "(color: lab(from red l a b))", supBody))
+  } else {
+    out.push(arena.addDecl(prop, applyShadowPrefix(replaced, prefix), false))
+  }
+}
+
+fun emitAlphaReplacedDropShadow(
+  arena: &mut AstArena,
+  out: &mut Buf<U64>,
+  prop: String,
+  value: &String,
+  alphaStr: &String,
+  colorVar: &String,
+) {
+  val layers = segment(value, 44u8)
+  var reqFb = false
+  var rewParts = Buf<String>()
+  for (i in 0u64 until layers.len) {
+    val rw = replaceShadowColorsMode(layers[i], colorVar, alphaStr, reqFb)
+    rewParts.push("drop-shadow(${rw})")
+  }
+  val replaced = strJoin(rewParts, " ")
+  if (reqFb) {
+    var dummy = false
+    var fbParts = Buf<String>()
+    for (i in 0u64 until layers.len) {
+      val fw = replaceShadowColorsMode(layers[i], colorVar, "", dummy)
+      fbParts.push("drop-shadow(${fw})")
+    }
+    out.push(arena.addDecl(prop.share(), strJoin(fbParts, " "), false))
+    var supBody = Buf<U64>()
+    supBody.push(arena.addDecl(prop, replaced, false))
+    out.push(arena.addAtRule("@supports", "(color: lab(from red l a b))", supBody))
+  } else {
+    out.push(arena.addDecl(prop, replaced, false))
+  }
+}
+
+fun formatDropShadowList(resolved: &String): String {
+  val segs = segment(resolved, 44u8)
+  var parts = Buf<String>()
+  for (i in 0u64 until segs.len) {
+    val s = segs[i].share()
+    parts.push("drop-shadow(${s})")
+  }
+  strJoin(parts, " ")
 }
 
 // ---- Utility Root Dispatch & Recognition ----

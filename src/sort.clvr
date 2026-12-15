@@ -1,6 +1,6 @@
 package tailwindcss
 
-// Exact Tailwind CSS v4.1.18 CSS Property Sort Order (258 properties, `qt`),
+// Exact Tailwind CSS v4.1.18 CSS Property Sort Order (337 properties, `qt`),
 // variant rank assignment, and deterministic merge sort for compiled utility candidates.
 
 const UNKNOWN_PROP_ORDER: U64 = 999999u64
@@ -52,7 +52,6 @@ fun buildPropertyOrderMap(): StrIndex {
   pushProp(m, idx, "display")
   pushProp(m, idx, "field-sizing")
   pushProp(m, idx, "aspect-ratio")
-  pushProp(m, idx, "size")
   pushProp(m, idx, "height")
   pushProp(m, idx, "max-height")
   pushProp(m, idx, "min-height")
@@ -366,55 +365,6 @@ data CompiledItem(
   val declCount: U64,           // total declaration count (for descending tie-break)
 )
 
-// Extract property indices and declaration count from a compiled utility's AST subtree
-private fun collectDeclMetrics(
-  arena: &AstArena,
-  id: U64,
-  propOrder: &StrIndex,
-  props: &mut Buf<U64>,
-  twSort: &mut Buf<U64>,
-  declCount: &mut U64,
-  fuel: U64,
-) decreases (fuel) {
-  if (fuel == 0u64 || id >= arena.nodes.len) { return }
-  val node = arena.nodes[id].share()
-  when (node.kind) {
-    NodeKind.Declaration -> {
-      if (node.name == "--tw-sort") {
-        val idx = mapU64Get(propOrder, node.value) ?: UNKNOWN_PROP_ORDER
-        twSort.push(idx)
-      } else {
-        declCount = declCount + 1u64
-        val idx = mapU64Get(propOrder, node.name)
-        if (idx != null) {
-          props.push(idx)
-        } else if (!strStartsWith(node.name, "--")) {
-          props.push(UNKNOWN_PROP_ORDER)
-        }
-      }
-    }
-    NodeKind.Rule -> {
-      for (i in 0u64 until node.children.len) {
-        collectDeclMetrics(arena, node.children[i], propOrder, props, twSort, declCount, fuel - 1u64)
-      }
-    }
-    NodeKind.AtRule -> {
-      if (node.name != "@property") {
-        for (i in 0u64 until node.children.len) {
-          collectDeclMetrics(arena, node.children[i], propOrder, props, twSort, declCount, fuel - 1u64)
-        }
-      }
-    }
-    NodeKind.Context -> {
-      for (i in 0u64 until node.children.len) {
-        collectDeclMetrics(arena, node.children[i], propOrder, props, twSort, declCount, fuel - 1u64)
-      }
-    }
-    NodeKind.AtRoot -> {}
-    NodeKind.Comment -> {}
-  }
-}
-
 fun sortU64Asc(xs: &mut Buf<U64>) {
   for (i in 1u64 until xs.len) {
     val cur = xs[i]
@@ -428,18 +378,7 @@ fun sortU64Asc(xs: &mut Buf<U64>) {
   }
 }
 
-fun sortU64DescDedup(xs: &mut Buf<U64>) {
-  for (i in 1u64 until xs.len) {
-    val cur = xs[i]
-    var j = i
-    while (j > 0u64 && xs[j - 1u64] < cur) decreases (j) {
-      val prev = xs[j - 1u64]
-      xs[j] = prev
-      j = j - 1u64
-    }
-    xs[j] = cur
-  }
-  // Dedup adjacent equal ranks
+private fun dedupSortedU64(xs: &mut Buf<U64>) {
   if (xs.len <= 1u64) { return }
   var write = 1u64
   for (r in 1u64 until xs.len) {
@@ -452,16 +391,77 @@ fun sortU64DescDedup(xs: &mut Buf<U64>) {
   xs.truncate(write)
 }
 
+fun sortU64DescDedup(xs: &mut Buf<U64>) {
+  for (i in 1u64 until xs.len) {
+    val cur = xs[i]
+    var j = i
+    while (j > 0u64 && xs[j - 1u64] < cur) decreases (j) {
+      val prev = xs[j - 1u64]
+      xs[j] = prev
+      j = j - 1u64
+    }
+    xs[j] = cur
+  }
+  dedupSortedU64(xs)
+}
+
+// Extract property indices and declaration count using exact upstream Tailwind v4.1.18 BFS (`getPropertySort`).
 fun computePropMetrics(arena: &AstArena, nodeId: U64, propOrder: &StrIndex): (Buf<U64>, U64) {
+  var q = Buf<U64>()
+  q.push(nodeId)
+  var head = 0u64
   var props = Buf<U64>()
-  var twSort = Buf<U64>()
   var count = 0u64
-  collectDeclMetrics(arena, nodeId, propOrder, props, twSort, count, 32u64)
-  if (twSort.len > 0u64) {
-    sortU64Asc(twSort)
-    return (twSort, count)
+  var seenTwSort = false
+  var guard = 4096u64
+  while (head < q.len && guard > 0u64) decreases (guard) {
+    guard = guard - 1u64
+    val id = q[head]
+    head = head + 1u64
+    if (id < arena.nodes.len) {
+      val node = arena.nodes[id].share()
+      when (node.kind) {
+        NodeKind.Declaration -> {
+          count = count + 1u64
+          if (!seenTwSort) {
+            if (node.name == "--tw-sort") {
+              val idx = mapU64Get(propOrder, node.value)
+              if (idx != null) {
+                props.push(idx)
+                seenTwSort = true
+              }
+            } else {
+              val idx = mapU64Get(propOrder, node.name)
+              if (idx != null) {
+                props.push(idx)
+              }
+            }
+          }
+        }
+        NodeKind.Rule -> {
+          for (i in 0u64 until node.children.len) {
+            q.push(node.children[i])
+          }
+        }
+        NodeKind.AtRule -> {
+          if (node.name != "@property") {
+            for (i in 0u64 until node.children.len) {
+              q.push(node.children[i])
+            }
+          }
+        }
+        NodeKind.Context -> {
+          for (i in 0u64 until node.children.len) {
+            q.push(node.children[i])
+          }
+        }
+        NodeKind.AtRoot -> {}
+        NodeKind.Comment -> {}
+      }
+    }
   }
   sortU64Asc(props)
+  dedupSortedU64(props)
   (props, count)
 }
 
@@ -493,9 +493,9 @@ fun compareCompiledItems(a: &CompiledItem, z: &CompiledItem): I32 {
     }
   }
   if (a.propIndices.len != z.propIndices.len) {
-    // Wait: if one has no known properties, push to end
-    if (a.propIndices.len == 0u64) { return 1i32 }
-    if (z.propIndices.len == 0u64) { return -1i32 }
+    // Matches upstream `(a.order[offset] ?? Infinity) - (z.order[offset] ?? Infinity)`:
+    // when one property list is a prefix of the other, the longer list has a finite index < Infinity.
+    return if (a.propIndices.len > z.propIndices.len) { -1i32 } else { 1i32 }
   }
 
   // 3. Descending declaration count (multi-property utilities before single-property overrides)

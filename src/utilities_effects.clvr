@@ -230,16 +230,10 @@ fun compileEffectsStatic(s: &String, theme: &Theme, arena: &mut AstArena): Buf<U
   }
   if (s == "rotate-none") { return decl1(arena, "rotate", "none") }
   if (s == "transform-cpu") {
-    var out = Buf<U64>()
-    out.push(emitTransformProps(arena))
-    out.push(arena.addDecl("transform", transformChain(), false))
-    return out
+    return decl1(arena, "transform", transformChain())
   }
   if (s == "transform-gpu") {
-    var out = Buf<U64>()
-    out.push(emitTransformProps(arena))
-    out.push(arena.addDecl("transform", "translateZ(0) ${transformChain()}", false))
-    return out
+    return decl1(arena, "transform", "translateZ(0) ${transformChain()}")
   }
   if (s == "transform-none") { return decl1(arena, "transform", "none") }
   if (s == "transform-flat") { return decl1(arena, "transform-style", "flat") }
@@ -328,25 +322,24 @@ fun compileEffectsStatic(s: &String, theme: &Theme, arena: &mut AstArena): Buf<U
   // Shadow / Ring / Outline / Filter / Transition / Misc statics
   if (s == "shadow-initial") {
     var out = Buf<U64>()
-    out.push(arena.addAtRootProperty("--tw-shadow-color", null, null))
+    out.push(emitShadowProps(arena))
     out.push(arena.addDecl("--tw-shadow-color", "initial", false))
     return out
   }
   if (s == "inset-shadow-initial") {
     var out = Buf<U64>()
-    out.push(arena.addAtRootProperty("--tw-inset-shadow-color", null, null))
+    out.push(emitShadowProps(arena))
     out.push(arena.addDecl("--tw-inset-shadow-color", "initial", false))
     return out
   }
   if (s == "ring-inset") {
     var out = Buf<U64>()
-    out.push(arena.addAtRootProperty("--tw-ring-inset", null, null))
+    out.push(emitShadowProps(arena))
     out.push(arena.addDecl("--tw-ring-inset", "inset", false))
     return out
   }
   if (s == "outline-hidden") {
     var out = Buf<U64>()
-    out.push(arena.addAtRootProperty("--tw-outline-style", "solid", null))
     out.push(arena.addDecl("--tw-outline-style", "none", false))
     out.push(arena.addDecl("outline-style", "none", false))
     var fc = Buf<U64>()
@@ -358,11 +351,7 @@ fun compileEffectsStatic(s: &String, theme: &Theme, arena: &mut AstArena): Buf<U
   if (s == "outline-none" || s == "outline-solid" || s == "outline-dashed" ||
       s == "outline-dotted" || s == "outline-double") {
     val st = strSlice(s, 8u64, s.len)
-    var out = Buf<U64>()
-    out.push(arena.addAtRootProperty("--tw-outline-style", "solid", null))
-    out.push(arena.addDecl("--tw-outline-style", st.share(), false))
-    out.push(arena.addDecl("outline-style", st, false))
-    return out
+    return decl2(arena, "--tw-outline-style", st.share(), "outline-style", st)
   }
   if (s == "drop-shadow-none") {
     var out = Buf<U64>()
@@ -384,11 +373,7 @@ fun compileEffectsStatic(s: &String, theme: &Theme, arena: &mut AstArena): Buf<U
   if (s == "will-change-contents") { return decl1(arena, "will-change", "contents") }
   if (s == "will-change-transform") { return decl1(arena, "will-change", "transform") }
   if (s == "content-none") {
-    var out = Buf<U64>()
-    out.push(arena.addAtRootProperty("--tw-content", "\"\"", null))
-    out.push(arena.addDecl("--tw-content", "none", false))
-    out.push(arena.addDecl("content", "none", false))
-    return out
+    return decl2(arena, "--tw-content", "none", "content", "none")
   }
   if (s == "contain-none" || s == "contain-content" || s == "contain-strict") {
     return decl1(arena, "contain", strSlice(s, 8u64, s.len))
@@ -429,20 +414,22 @@ private fun emitSimpleFilter(arena: &mut AstArena, isBackdrop: Bool, fnName: Str
   out
 }
 
-private fun emitBoxShadowDecl(arena: &mut AstArena, isInset: Bool, shadowVal: String, mod: &CandModifier): Buf<U64>? {
+private fun emitBoxShadowDecl(
+  arena: &mut AstArena,
+  isInset: Bool,
+  shadowVal: &String,
+  alphaStr: &String,
+  prefix: &String,
+): Buf<U64> {
   var out = Buf<U64>()
   out.push(emitShadowProps(arena))
   val alphaVar = if (isInset) { "--tw-inset-shadow-alpha" } else { "--tw-shadow-alpha" }
   val colorVar = if (isInset) { "--tw-inset-shadow-color" } else { "--tw-shadow-color" }
   val targetVar = if (isInset) { "--tw-inset-shadow" } else { "--tw-shadow" }
-  if (mod.kind != ModKind.None) {
-    val a = if (mod.kind == ModKind.Arbitrary) { mod.value.share() }
-      else if (isNonNegInt(mod.value)) { "${mod.value}%" }
-      else { return null }
-    out.push(arena.addDecl(alphaVar.share(), a, false))
+  if (alphaStr.len > 0u64) {
+    out.push(arena.addDecl(alphaVar, alphaStr.share(), false))
   }
-  val rew = replaceShadowColors(shadowVal, colorVar, alphaVar, isInset)
-  out.push(arena.addDecl(targetVar, rew, false))
+  emitAlphaReplacedShadow(arena, out, targetVar, shadowVal, alphaStr, colorVar, prefix)
   out.push(arena.addDecl("box-shadow", boxShadowChain(), false))
   out
 }
@@ -465,8 +452,10 @@ fun compileEffectsFunctional(cand: &Candidate, theme: &Theme, arena: &mut AstAre
   if (!neg && base == "perspective") {
     if (mod.kind != ModKind.None || cv.kind == CandValKind.None) { return null }
     val v = if (cv.kind == CandValKind.Arbitrary) { cv.value.share() }
-      else if (cv.value == "none") { "none" }
-      else { theme.resolveOne(cv.value.share(), "--perspective") ?: return null }
+      else {
+        theme.resolveOne(cv.value.share(), "--perspective")
+          ?: (if (cv.value == "none") { "none" } else { return null })
+      }
     return decl1(arena, "perspective", v)
   }
 
@@ -567,14 +556,13 @@ fun compileEffectsFunctional(cand: &Candidate, theme: &Theme, arena: &mut AstAre
   }
   if (!neg && base == "transform") {
     if (mod.kind != ModKind.None) { return null }
-    if (cv.kind == CandValKind.None) {
-      var out = Buf<U64>()
-      out.push(emitTransformProps(arena))
-      out.push(arena.addDecl("transform", transformChain(), false))
-      return out
-    }
-    if (cv.kind == CandValKind.Arbitrary) { return decl1(arena, "transform", cv.value.share()) }
-    return null
+    val v = if (cv.kind == CandValKind.None) { transformChain() }
+      else if (cv.kind == CandValKind.Arbitrary) { cv.value.share() }
+      else { return null }
+    var out = Buf<U64>()
+    out.push(emitTransformProps(arena))
+    out.push(arena.addDecl("transform", v, false))
+    return out
   }
 
   // Cursor / List / List-Image / Accent / Caret / Scroll-M / Scroll-P
@@ -587,15 +575,19 @@ fun compileEffectsFunctional(cand: &Candidate, theme: &Theme, arena: &mut AstAre
   if (!neg && base == "list") {
     if (mod.kind != ModKind.None || cv.kind == CandValKind.None) { return null }
     val v = if (cv.kind == CandValKind.Arbitrary) { cv.value.share() }
-      else if (cv.value == "none" || cv.value == "disc" || cv.value == "decimal") { cv.value.share() }
-      else { theme.resolveOne(cv.value.share(), "--list-style-type") ?: return null }
+      else {
+        theme.resolveOne(cv.value.share(), "--list-style-type")
+          ?: (if (cv.value == "none" || cv.value == "disc" || cv.value == "decimal") { cv.value.share() } else { return null })
+      }
     return decl1(arena, "list-style-type", v)
   }
   if (!neg && base == "list-image") {
     if (mod.kind != ModKind.None || cv.kind == CandValKind.None) { return null }
     val v = if (cv.kind == CandValKind.Arbitrary) { cv.value.share() }
-      else if (cv.value == "none") { "none" }
-      else { theme.resolveOne(cv.value.share(), "--list-style-image") ?: return null }
+      else {
+        theme.resolveOne(cv.value.share(), "--list-style-image")
+          ?: (if (cv.value == "none") { "none" } else { return null })
+      }
     return decl1(arena, "list-style-image", v)
   }
   if (!neg && base == "accent") {
@@ -624,17 +616,12 @@ fun compileEffectsFunctional(cand: &Candidate, theme: &Theme, arena: &mut AstAre
     val isInset = base == "inset-shadow"
     val ns = if (isInset) { "--inset-shadow" } else { "--shadow" }
     val colVar = if (isInset) { "--tw-inset-shadow-color" } else { "--tw-shadow-color" }
+    val alphaVar = if (isInset) { "--tw-inset-shadow-alpha" } else { "--tw-shadow-alpha" }
     val targetVar = if (isInset) { "--tw-inset-shadow" } else { "--tw-shadow" }
+    val alphaStr = parseShadowAlphaModifier(mod)
     if (cv.kind == CandValKind.None) {
       val defS = theme.resolveValueOne(null, ns) ?: return null
-      return emitBoxShadowDecl(arena, isInset, defS, mod)
-    }
-    if (cv.kind == CandValKind.Named && cv.value == "none" && mod.kind == ModKind.None) {
-      var out = Buf<U64>()
-      out.push(emitShadowProps(arena))
-      out.push(arena.addDecl(targetVar, "0 0 #0000", false))
-      out.push(arena.addDecl("box-shadow", boxShadowChain(), false))
-      return out
+      return emitBoxShadowDecl(arena, isInset, defS, alphaStr, "")
     }
     if (cv.kind == CandValKind.Arbitrary) {
       val dt = if (cv.dataType.len > 0u64) { cv.dataType.share() } else { inferDataType(cv.value, "color") ?: "" }
@@ -642,19 +629,35 @@ fun compileEffectsFunctional(cand: &Candidate, theme: &Theme, arena: &mut AstAre
         val col = withModifierOpacity(cv.value, mod, theme) ?: return null
         var out = Buf<U64>()
         out.push(emitShadowProps(arena))
-        out.push(arena.addDecl(colVar, col, false))
+        out.push(arena.addDecl(colVar, withAlpha(col, "var(${alphaVar})"), false))
         return out
       }
-      return emitBoxShadowDecl(arena, isInset, cv.value.share(), mod)
+      val pfx = if (isInset) { "inset " } else { "" }
+      return emitBoxShadowDecl(arena, isInset, cv.value, alphaStr, pfx)
+    }
+    if (cv.value == "none") {
+      if (mod.kind != ModKind.None) { return null }
+      var out = Buf<U64>()
+      out.push(emitShadowProps(arena))
+      out.push(arena.addDecl(targetVar, "0 0 #0000", false))
+      out.push(arena.addDecl("box-shadow", boxShadowChain(), false))
+      return out
+    }
+    if (cv.value == "inherit") {
+      if (mod.kind != ModKind.None) { return null }
+      var out = Buf<U64>()
+      out.push(emitShadowProps(arena))
+      out.push(arena.addDecl(colVar, "inherit", false))
+      return out
     }
     val thSh = theme.resolveValueOne(cv.value.share(), ns)
     if (thSh != null) {
-      return emitBoxShadowDecl(arena, isInset, thSh, mod)
+      return emitBoxShadowDecl(arena, isInset, thSh, alphaStr, "")
     }
     val col = resolveColorValue(cv, mod, theme, "--box-shadow-color", "--color", "") ?: return null
     var out = Buf<U64>()
     out.push(emitShadowProps(arena))
-    out.push(arena.addDecl(colVar, col, false))
+    out.push(arena.addDecl(colVar, withAlpha(col, "var(${alphaVar})"), false))
     return out
   }
 
@@ -664,8 +667,8 @@ fun compileEffectsFunctional(cand: &Candidate, theme: &Theme, arena: &mut AstAre
     val colVar = if (isInset) { "--tw-inset-ring-color" } else { "--tw-ring-color" }
     if (cv.kind == CandValKind.None) {
       if (mod.kind != ModKind.None) { return null }
-      val defW = if (isInset) { "1px" } else { theme.resolveOne(null, "--default-ring-width") ?: "1px" }
-      val defC = if (isInset) { "currentcolor" } else { theme.resolveOne(null, "--default-ring-color") ?: "currentcolor" }
+      val defW = if (isInset) { "1px" } else { theme.resolveValueOne(null, "--default-ring-width") ?: "1px" }
+      val defC = if (isInset) { "currentcolor" } else { theme.resolveValueOne(null, "--default-ring-color") ?: "currentcolor" }
       var out = Buf<U64>()
       out.push(emitShadowProps(arena))
       if (isInset) {
@@ -680,7 +683,7 @@ fun compileEffectsFunctional(cand: &Candidate, theme: &Theme, arena: &mut AstAre
       val dt = if (cv.dataType.len > 0u64) { cv.dataType.share() } else { inferDataType(cv.value, "color,length") ?: "color" }
       if (dt == "length") {
         if (mod.kind != ModKind.None) { return null }
-        val defC = if (isInset) { "currentcolor" } else { theme.resolveOne(null, "--default-ring-color") ?: "currentcolor" }
+        val defC = if (isInset) { "currentcolor" } else { theme.resolveValueOne(null, "--default-ring-color") ?: "currentcolor" }
         var out = Buf<U64>()
         out.push(emitShadowProps(arena))
         if (isInset) {
@@ -692,22 +695,16 @@ fun compileEffectsFunctional(cand: &Candidate, theme: &Theme, arena: &mut AstAre
         return out
       }
       val col = withModifierOpacity(cv.value, mod, theme) ?: return null
-      var out = Buf<U64>()
-      out.push(emitShadowProps(arena))
-      out.push(arena.addDecl(colVar, col, false))
-      return out
+      return decl1(arena, colVar, col)
     }
     val col = resolveColorValue(cv, mod, theme, "--ring-color", "--color", "")
     if (col != null) {
-      var out = Buf<U64>()
-      out.push(emitShadowProps(arena))
-      out.push(arena.addDecl(colVar, col, false))
-      return out
+      return decl1(arena, colVar, col)
     }
     if (mod.kind != ModKind.None) { return null }
     val wv = theme.resolveOne(cv.value.share(), "--ring-width")
       ?: (if (isNonNegInt(cv.value)) { "${cv.value}px" } else { return null })
-    val defC = if (isInset) { "currentcolor" } else { theme.resolveOne(null, "--default-ring-color") ?: "currentcolor" }
+    val defC = if (isInset) { "currentcolor" } else { theme.resolveValueOne(null, "--default-ring-color") ?: "currentcolor" }
     var out = Buf<U64>()
     out.push(emitShadowProps(arena))
     if (isInset) {
@@ -724,41 +721,38 @@ fun compileEffectsFunctional(cand: &Candidate, theme: &Theme, arena: &mut AstAre
       val dt = if (cv.dataType.len > 0u64) { cv.dataType.share() } else { inferDataType(cv.value, "color,length") ?: "color" }
       if (dt == "length") {
         if (mod.kind != ModKind.None) { return null }
-        var out = Buf<U64>()
-        out.push(emitShadowProps(arena))
-        out.push(arena.addDecl("--tw-ring-offset-width", cv.value.share(), false))
-        out.push(arena.addDecl("--tw-ring-offset-shadow", "var(--tw-ring-inset,) 0 0 0 var(--tw-ring-offset-width) var(--tw-ring-offset-color)", false))
-        return out
+        return decl2(arena,
+          "--tw-ring-offset-width", cv.value.share(),
+          "--tw-ring-offset-shadow", "var(--tw-ring-inset,) 0 0 0 var(--tw-ring-offset-width) var(--tw-ring-offset-color)"
+        )
       }
       val col = withModifierOpacity(cv.value, mod, theme) ?: return null
-      var out = Buf<U64>()
-      out.push(emitShadowProps(arena))
-      out.push(arena.addDecl("--tw-ring-offset-color", col, false))
-      return out
+      return decl1(arena, "--tw-ring-offset-color", col)
     }
-    if (mod.kind == ModKind.None) {
-      val wvOpt = theme.resolveOne(cv.value.share(), "--ring-offset-width")
-      val wv = if (wvOpt != null) { wvOpt } else if (isNonNegInt(cv.value)) { "${cv.value}px" } else { "" }
-      if (wv.len > 0u64) {
-        var out = Buf<U64>()
-        out.push(emitShadowProps(arena))
-        out.push(arena.addDecl("--tw-ring-offset-width", wv, false))
-        out.push(arena.addDecl("--tw-ring-offset-shadow", "var(--tw-ring-inset,) 0 0 0 var(--tw-ring-offset-width) var(--tw-ring-offset-color)", false))
-        return out
-      }
+    val wvOpt = theme.resolveOne(cv.value.share(), "--ring-offset-width")
+    if (wvOpt != null) {
+      if (mod.kind != ModKind.None) { return null }
+      return decl2(arena,
+        "--tw-ring-offset-width", wvOpt,
+        "--tw-ring-offset-shadow", "var(--tw-ring-inset,) 0 0 0 var(--tw-ring-offset-width) var(--tw-ring-offset-color)"
+      )
+    }
+    if (isNonNegInt(cv.value)) {
+      if (mod.kind != ModKind.None) { return null }
+      return decl2(arena,
+        "--tw-ring-offset-width", "${cv.value}px",
+        "--tw-ring-offset-shadow", "var(--tw-ring-inset,) 0 0 0 var(--tw-ring-offset-width) var(--tw-ring-offset-color)"
+      )
     }
     val col = resolveColorValue(cv, mod, theme, "--ring-offset-color", "--color", "") ?: return null
-    var out = Buf<U64>()
-    out.push(emitShadowProps(arena))
-    out.push(arena.addDecl("--tw-ring-offset-color", col, false))
-    return out
+    return decl1(arena, "--tw-ring-offset-color", col)
   }
 
   // Outline & Outline-offset
   if (!neg && base == "outline") {
     if (cv.kind == CandValKind.None) {
       if (mod.kind != ModKind.None) { return null }
-      val defW = theme.resolveOne(null, "--default-outline-width") ?: "1px"
+      val defW = theme.resolveValueOne(null, "--default-outline-width") ?: "1px"
       var out = Buf<U64>()
       out.push(arena.addAtRootProperty("--tw-outline-style", "solid", null))
       out.push(arena.addDecl("outline-style", "var(--tw-outline-style)", false))
@@ -833,6 +827,18 @@ fun compileEffectsFunctional(cand: &Candidate, theme: &Theme, arena: &mut AstAre
   if (!neg && (base == "blur" || base == "backdrop-blur")) {
     if (mod.kind != ModKind.None) { return null }
     val isBk = base == "backdrop-blur"
+    val argOpt: String? = if (cv.kind == CandValKind.None) {
+      if (isBk) { theme.resolveTwo(null, "--backdrop-blur", "--blur") }
+      else { theme.resolveOne(null, "--blur") }
+    } else if (cv.kind == CandValKind.Arbitrary) {
+      cv.value.share()
+    } else {
+      if (isBk) { theme.resolveTwo(cv.value.share(), "--backdrop-blur", "--blur") }
+      else { theme.resolveOne(cv.value.share(), "--blur") }
+    }
+    if (argOpt != null) {
+      return emitSimpleFilter(arena, isBk, "blur", argOpt)
+    }
     if (cv.kind == CandValKind.Named && cv.value == "none") {
       var out = Buf<U64>()
       if (isBk) {
@@ -847,16 +853,7 @@ fun compileEffectsFunctional(cand: &Candidate, theme: &Theme, arena: &mut AstAre
       }
       return out
     }
-    val arg = if (cv.kind == CandValKind.None) {
-      if (isBk) { theme.resolveTwo(null, "--backdrop-blur", "--blur") ?: return null }
-      else { theme.resolveOne(null, "--blur") ?: return null }
-    } else if (cv.kind == CandValKind.Arbitrary) {
-      cv.value.share()
-    } else {
-      if (isBk) { theme.resolveTwo(cv.value.share(), "--backdrop-blur", "--blur") ?: return null }
-      else { theme.resolveOne(cv.value.share(), "--blur") ?: return null }
-    }
-    return emitSimpleFilter(arena, isBk, "blur", arg)
+    return null
   }
   if (!neg && (base == "brightness" || base == "backdrop-brightness" ||
                base == "contrast" || base == "backdrop-contrast" ||
@@ -865,8 +862,11 @@ fun compileEffectsFunctional(cand: &Candidate, theme: &Theme, arena: &mut AstAre
     val isBk = strStartsWith(base, "backdrop-")
     val fn = if (isBk) { strSlice(base, 9u64, base.len) } else { base.share() }
     val arg = if (cv.kind == CandValKind.Arbitrary) { cv.value.share() }
-      else if (isNonNegInt(cv.value)) { "${cv.value}%" }
-      else { return null }
+      else {
+        val th = if (isBk) { theme.resolveTwo(cv.value.share(), "--backdrop-${fn}", "--${fn}") }
+          else { theme.resolveOne(cv.value.share(), "--${fn}") }
+        th ?: (if (isNonNegInt(cv.value)) { "${cv.value}%" } else { return null })
+      }
     return emitSimpleFilter(arena, isBk, fn, arg)
   }
   if (!neg && (base == "grayscale" || base == "backdrop-grayscale" ||
@@ -877,16 +877,24 @@ fun compileEffectsFunctional(cand: &Candidate, theme: &Theme, arena: &mut AstAre
     val fn = if (isBk) { strSlice(base, 9u64, base.len) } else { base.share() }
     val arg = if (cv.kind == CandValKind.None) { "100%" }
       else if (cv.kind == CandValKind.Arbitrary) { cv.value.share() }
-      else if (isNonNegInt(cv.value)) { "${cv.value}%" }
-      else { return null }
+      else {
+        val th = if (isBk) { theme.resolveTwo(cv.value.share(), "--backdrop-${fn}", "--${fn}") }
+          else { theme.resolveOne(cv.value.share(), "--${fn}") }
+        th ?: (if (isNonNegInt(cv.value)) { "${cv.value}%" } else { return null })
+      }
     return emitSimpleFilter(arena, isBk, fn, arg)
   }
   if (base == "hue-rotate" || base == "backdrop-hue-rotate") {
     if (mod.kind != ModKind.None || cv.kind == CandValKind.None) { return null }
     val isBk = base == "backdrop-hue-rotate"
     val arg = if (cv.kind == CandValKind.Arbitrary) { negateExpr(cv.value, neg) }
-      else if (isNonNegInt(cv.value)) { if (neg) { "calc(${cv.value}deg * -1)" } else { "${cv.value}deg" } }
-      else { return null }
+      else {
+        val th = if (isBk) { theme.resolveTwo(cv.value.share(), "--backdrop-hue-rotate", "--hue-rotate") }
+          else { theme.resolveOne(cv.value.share(), "--hue-rotate") }
+        if (th != null) { negateExpr(th, neg) }
+        else if (isNonNegInt(cv.value)) { if (neg) { "calc(${cv.value}deg * -1)" } else { "${cv.value}deg" } }
+        else { return null }
+      }
     return emitSimpleFilter(arena, isBk, "hue-rotate", arg)
   }
   if (!neg && base == "backdrop-opacity") {
@@ -899,13 +907,17 @@ fun compileEffectsFunctional(cand: &Candidate, theme: &Theme, arena: &mut AstAre
     return emitSimpleFilter(arena, true, "opacity", arg)
   }
   if (!neg && base == "drop-shadow") {
-    var out = Buf<U64>()
-    out.push(emitFilterProps(arena))
+    val alphaStr = parseShadowAlphaModifier(mod)
     if (cv.kind == CandValKind.None) {
       val defS = theme.resolveValueOne(null, "--drop-shadow") ?: return null
-      val rew = replaceShadowColors(defS, "--tw-drop-shadow-color", "--tw-drop-shadow-alpha", false)
-      out.push(arena.addDecl("--tw-drop-shadow-size", "drop-shadow(${rew})", false))
-      out.push(arena.addDecl("--tw-drop-shadow", "var(--tw-drop-shadow-size)", false))
+      val resolved = theme.resolveOne(null, "--drop-shadow") ?: return null
+      var out = Buf<U64>()
+      out.push(emitFilterProps(arena))
+      if (alphaStr.len > 0u64) {
+        out.push(arena.addDecl("--tw-drop-shadow-alpha", alphaStr.share(), false))
+      }
+      emitAlphaReplacedDropShadow(arena, out, "--tw-drop-shadow-size", defS, alphaStr, "--tw-drop-shadow-color")
+      out.push(arena.addDecl("--tw-drop-shadow", formatDropShadowList(resolved), false))
       out.push(arena.addDecl("filter", filterChain(), false))
       return out
     }
@@ -913,54 +925,79 @@ fun compileEffectsFunctional(cand: &Candidate, theme: &Theme, arena: &mut AstAre
       val dt = if (cv.dataType.len > 0u64) { cv.dataType.share() } else { inferDataType(cv.value, "color") ?: "" }
       if (dt == "color") {
         val col = withModifierOpacity(cv.value, mod, theme) ?: return null
-        out.push(arena.addDecl("--tw-drop-shadow-color", col, false))
+        var out = Buf<U64>()
+        out.push(emitFilterProps(arena))
+        out.push(arena.addDecl("--tw-drop-shadow-color", withAlpha(col, "var(--tw-drop-shadow-alpha)"), false))
+        out.push(arena.addDecl("--tw-drop-shadow", "var(--tw-drop-shadow-size)", false))
         return out
       }
-      val rew = replaceShadowColors(cv.value, "--tw-drop-shadow-color", "--tw-drop-shadow-alpha", false)
-      out.push(arena.addDecl("--tw-drop-shadow-size", "drop-shadow(${rew})", false))
+      if (mod.kind != ModKind.None && alphaStr.len == 0u64) { return null }
+      var out = Buf<U64>()
+      out.push(emitFilterProps(arena))
+      if (alphaStr.len > 0u64) {
+        out.push(arena.addDecl("--tw-drop-shadow-alpha", alphaStr.share(), false))
+      }
+      emitAlphaReplacedDropShadow(arena, out, "--tw-drop-shadow-size", cv.value, alphaStr, "--tw-drop-shadow-color")
       out.push(arena.addDecl("--tw-drop-shadow", "var(--tw-drop-shadow-size)", false))
       out.push(arena.addDecl("filter", filterChain(), false))
       return out
     }
     val thDs = theme.resolveValueOne(cv.value.share(), "--drop-shadow")
-    if (thDs != null) {
-      if (mod.kind != ModKind.None) {
-        val a = if (mod.kind == ModKind.Arbitrary) { mod.value.share() }
-          else if (isNonNegInt(mod.value)) { "${mod.value}%" }
-          else { return null }
-        out.push(arena.addDecl("--tw-drop-shadow-alpha", a, false))
+    val thDsRes = theme.resolveOne(cv.value.share(), "--drop-shadow")
+    if (thDs != null && thDsRes != null) {
+      if (mod.kind != ModKind.None && alphaStr.len == 0u64) { return null }
+      var out = Buf<U64>()
+      out.push(emitFilterProps(arena))
+      if (alphaStr.len > 0u64) {
+        out.push(arena.addDecl("--tw-drop-shadow-alpha", alphaStr.share(), false))
       }
-      val rew = replaceShadowColors(thDs, "--tw-drop-shadow-color", "--tw-drop-shadow-alpha", false)
-      out.push(arena.addDecl("--tw-drop-shadow-size", "drop-shadow(${rew})", false))
-      val thDsVar = theme.resolveOne(cv.value.share(), "--drop-shadow")
-      if (mod.kind == ModKind.None && thDsVar != null) {
-        val dv = thDsVar
-        out.push(arena.addDecl("--tw-drop-shadow", "drop-shadow(${dv})", false))
-      } else {
+      emitAlphaReplacedDropShadow(arena, out, "--tw-drop-shadow-size", thDs, alphaStr, "--tw-drop-shadow-color")
+      if (alphaStr.len > 0u64) {
         out.push(arena.addDecl("--tw-drop-shadow", "var(--tw-drop-shadow-size)", false))
+      } else {
+        out.push(arena.addDecl("--tw-drop-shadow", formatDropShadowList(thDsRes), false))
       }
       out.push(arena.addDecl("filter", filterChain(), false))
       return out
     }
     val col = resolveColorValue(cv, mod, theme, "--drop-shadow-color", "--color", "") ?: return null
-    out.push(arena.addDecl("--tw-drop-shadow-color", col, false))
+    var out = Buf<U64>()
+    out.push(emitFilterProps(arena))
+    if (col == "inherit") {
+      out.push(arena.addDecl("--tw-drop-shadow-color", "inherit", false))
+    } else {
+      out.push(arena.addDecl("--tw-drop-shadow-color", withAlpha(col, "var(--tw-drop-shadow-alpha)"), false))
+    }
+    out.push(arena.addDecl("--tw-drop-shadow", "var(--tw-drop-shadow-size)", false))
     return out
   }
 
-  // Animations & Transitions
+  // Animations & Transitions (resolve theme BEFORE staticValues!)
   if (!neg && base == "animate") {
     if (mod.kind != ModKind.None || cv.kind == CandValKind.None) { return null }
     val v = if (cv.kind == CandValKind.Arbitrary) { cv.value.share() }
-      else if (cv.value == "none") { "none" }
-      else { theme.resolveOne(cv.value.share(), "--animate") ?: return null }
+      else {
+        theme.resolveOne(cv.value.share(), "--animate")
+          ?: (if (cv.value == "none") { "none" } else { return null })
+      }
     return decl1(arena, "animation", v)
   }
   if (!neg && base == "transition") {
     if (mod.kind != ModKind.None) { return null }
     val defDur = theme.resolveOne(null, "--default-transition-duration") ?: "0s"
     val defEase = theme.resolveOne(null, "--default-transition-timing-function") ?: "ease"
-    if (cv.kind == CandValKind.Named && cv.value == "none") {
-      return decl1(arena, "transition-property", "none")
+    if (cv.kind == CandValKind.Named) {
+      val thProp = theme.resolveOne(cv.value.share(), "--transition-property")
+      if (thProp != null) {
+        return decl3(arena,
+          "transition-property", thProp,
+          "transition-timing-function", "var(--tw-ease, ${defEase})",
+          "transition-duration", "var(--tw-duration, ${defDur})"
+        )
+      }
+      if (cv.value == "none") {
+        return decl1(arena, "transition-property", "none")
+      }
     }
     val propVal = if (cv.kind == CandValKind.None) {
       "color, background-color, border-color, outline-color, text-decoration-color, fill, stroke, --tw-gradient-from, --tw-gradient-via, --tw-gradient-to, opacity, box-shadow, transform, translate, scale, rotate, filter, -webkit-backdrop-filter, backdrop-filter, display, content-visibility, overlay, pointer-events"
@@ -977,7 +1014,7 @@ fun compileEffectsFunctional(cand: &Candidate, theme: &Theme, arena: &mut AstAre
     } else if (cv.value == "transform") {
       "transform, translate, scale, rotate"
     } else {
-      theme.resolveOne(cv.value.share(), "--transition-property") ?: return null
+      return null
     }
     return decl3(arena,
       "transition-property", propVal,
@@ -1009,20 +1046,30 @@ fun compileEffectsFunctional(cand: &Candidate, theme: &Theme, arena: &mut AstAre
   }
   if (!neg && base == "ease") {
     if (mod.kind != ModKind.None || cv.kind == CandValKind.None) { return null }
+    val vOpt: String? = if (cv.kind == CandValKind.Arbitrary) { cv.value.share() }
+      else { theme.resolveOne(cv.value.share(), "--ease") }
+    if (vOpt != null) {
+      val v = vOpt
+      var out = Buf<U64>()
+      out.push(arena.addAtRootProperty("--tw-ease", null, null))
+      out.push(arena.addDecl("--tw-ease", v.share(), false))
+      out.push(arena.addDecl("transition-timing-function", v, false))
+      return out
+    }
     if (cv.kind == CandValKind.Named && cv.value == "initial") {
       var out = Buf<U64>()
       out.push(arena.addAtRootProperty("--tw-ease", null, null))
       out.push(arena.addDecl("--tw-ease", "initial", false))
       return out
     }
-    val v = if (cv.kind == CandValKind.Arbitrary) { cv.value.share() }
-      else if (cv.value == "linear") { "linear" }
-      else { theme.resolveOne(cv.value.share(), "--ease") ?: return null }
-    var out = Buf<U64>()
-    out.push(arena.addAtRootProperty("--tw-ease", null, null))
-    out.push(arena.addDecl("--tw-ease", v.share(), false))
-    out.push(arena.addDecl("transition-timing-function", v, false))
-    return out
+    if (cv.kind == CandValKind.Named && cv.value == "linear") {
+      var out = Buf<U64>()
+      out.push(arena.addAtRootProperty("--tw-ease", null, null))
+      out.push(arena.addDecl("--tw-ease", "linear", false))
+      out.push(arena.addDecl("transition-timing-function", "linear", false))
+      return out
+    }
+    return null
   }
 
   // Misc: will-change, content, contain

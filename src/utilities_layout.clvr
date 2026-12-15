@@ -154,8 +154,8 @@ private fun emitSpaceUtility(arena: &mut AstArena, isY: Bool, v: String): Buf<U6
   val sortProp = if (isY) { "column-gap" } else { "row-gap" }
   val startProp = if (isY) { "margin-block-start" } else { "margin-inline-start" }
   val endProp = if (isY) { "margin-block-end" } else { "margin-inline-end" }
+  out.push(arena.addAtRootProperty(varName.share(), "0", null))
   var inner = Buf<U64>()
-  inner.push(arena.addAtRootProperty(varName.share(), "0", null))
   inner.push(arena.addDecl("--tw-sort", sortProp, false))
   inner.push(arena.addDecl(varName.share(), "0", false))
   inner.push(arena.addDecl(startProp, "calc(${v} * var(${varName}))", false))
@@ -349,9 +349,24 @@ fun compileLayoutStatic(s: &String, theme: &Theme, arena: &mut AstArena): Buf<U6
   if (s == "border-spacing-y-px") { return emitBorderSpacing(arena, "y", "1px") }
 
   // Break before/inside/after
-  if (strStartsWith(s, "break-before-")) { return decl1(arena, "break-before", strSlice(s, 13u64, s.len)) }
-  if (strStartsWith(s, "break-inside-")) { return decl1(arena, "break-inside", strSlice(s, 13u64, s.len)) }
-  if (strStartsWith(s, "break-after-")) { return decl1(arena, "break-after", strSlice(s, 12u64, s.len)) }
+  if (strStartsWith(s, "break-before-")) {
+    val v = strSlice(s, 13u64, s.len)
+    if (inWordList(v, "|auto|avoid|all|avoid-page|page|left|right|column|")) {
+      return decl1(arena, "break-before", v)
+    }
+  }
+  if (strStartsWith(s, "break-inside-")) {
+    val v = strSlice(s, 13u64, s.len)
+    if (inWordList(v, "|auto|avoid|avoid-page|avoid-column|")) {
+      return decl1(arena, "break-inside", v)
+    }
+  }
+  if (strStartsWith(s, "break-after-")) {
+    val v = strSlice(s, 12u64, s.len)
+    if (inWordList(v, "|auto|avoid|all|avoid-page|page|left|right|column|")) {
+      return decl1(arena, "break-after", v)
+    }
+  }
 
   // Grid flow & flex direction/wrap
   if (s == "grid-flow-row") { return decl1(arena, "grid-auto-flow", "row") }
@@ -447,10 +462,10 @@ fun compileLayoutStatic(s: &String, theme: &Theme, arena: &mut AstArena): Buf<U6
   if (s == "self-baseline-last") { return decl1(arena, "align-self", "last baseline") }
 
   if (s == "justify-self-auto") { return decl1(arena, "justify-self", "auto") }
-  if (s == "justify-self-start") { return decl1(arena, "justify-self", "start") }
-  if (s == "justify-self-end") { return decl1(arena, "justify-self", "end") }
+  if (s == "justify-self-start") { return decl1(arena, "justify-self", "flex-start") }
+  if (s == "justify-self-end") { return decl1(arena, "justify-self", "flex-end") }
   if (s == "justify-self-center") { return decl1(arena, "justify-self", "center") }
-  if (s == "justify-self-end-safe") { return decl1(arena, "justify-self", "safe end") }
+  if (s == "justify-self-end-safe") { return decl1(arena, "justify-self", "safe flex-end") }
   if (s == "justify-self-center-safe") { return decl1(arena, "justify-self", "safe center") }
   if (s == "justify-self-stretch") { return decl1(arena, "justify-self", "stretch") }
 
@@ -463,29 +478,49 @@ fun compileLayoutStatic(s: &String, theme: &Theme, arena: &mut AstArena): Buf<U6
   if (s == "space-y-px") { return emitSpaceUtility(arena, true, "1px") }
   if (s == "-space-y-px") { return emitSpaceUtility(arena, true, "-1px") }
   if (s == "space-x-reverse") {
-    var inner = Buf<U64>()
-    inner.push(arena.addAtRootProperty("--tw-space-x-reverse", "0", null))
-    inner.push(arena.addDecl("--tw-space-x-reverse", "1", false))
     var out = Buf<U64>()
+    out.push(arena.addAtRootProperty("--tw-space-x-reverse", "0", null))
+    var inner = Buf<U64>()
+    inner.push(arena.addDecl("--tw-sort", "row-gap", false))
+    inner.push(arena.addDecl("--tw-space-x-reverse", "1", false))
     out.push(arena.addRule(":where(& > :not(:last-child))", inner))
     return out
   }
   if (s == "space-y-reverse") {
-    var inner = Buf<U64>()
-    inner.push(arena.addAtRootProperty("--tw-space-y-reverse", "0", null))
-    inner.push(arena.addDecl("--tw-space-y-reverse", "1", false))
     var out = Buf<U64>()
+    out.push(arena.addAtRootProperty("--tw-space-y-reverse", "0", null))
+    var inner = Buf<U64>()
+    inner.push(arena.addDecl("--tw-sort", "column-gap", false))
+    inner.push(arena.addDecl("--tw-space-y-reverse", "1", false))
     out.push(arena.addRule(":where(& > :not(:last-child))", inner))
     return out
   }
 
-  // Overflow, overscroll, scroll-behavior
-  if (strStartsWith(s, "overflow-x-")) { return decl1(arena, "overflow-x", strSlice(s, 11u64, s.len)) }
-  if (strStartsWith(s, "overflow-y-")) { return decl1(arena, "overflow-y", strSlice(s, 11u64, s.len)) }
-  if (strStartsWith(s, "overflow-")) { return decl1(arena, "overflow", strSlice(s, 9u64, s.len)) }
-  if (strStartsWith(s, "overscroll-x-")) { return decl1(arena, "overscroll-behavior-x", strSlice(s, 13u64, s.len)) }
-  if (strStartsWith(s, "overscroll-y-")) { return decl1(arena, "overscroll-behavior-y", strSlice(s, 13u64, s.len)) }
-  if (strStartsWith(s, "overscroll-")) { return decl1(arena, "overscroll-behavior", strSlice(s, 11u64, s.len)) }
+  // Overflow, overscroll, scroll-behavior (guard exact values so `overflow-ellipsis` passes through to visual!)
+  if (strStartsWith(s, "overflow-x-")) {
+    val v = strSlice(s, 11u64, s.len)
+    if (inWordList(v, "|auto|hidden|clip|visible|scroll|")) { return decl1(arena, "overflow-x", v) }
+  }
+  if (strStartsWith(s, "overflow-y-")) {
+    val v = strSlice(s, 11u64, s.len)
+    if (inWordList(v, "|auto|hidden|clip|visible|scroll|")) { return decl1(arena, "overflow-y", v) }
+  }
+  if (strStartsWith(s, "overflow-")) {
+    val v = strSlice(s, 9u64, s.len)
+    if (inWordList(v, "|auto|hidden|clip|visible|scroll|")) { return decl1(arena, "overflow", v) }
+  }
+  if (strStartsWith(s, "overscroll-x-")) {
+    val v = strSlice(s, 13u64, s.len)
+    if (inWordList(v, "|auto|contain|none|")) { return decl1(arena, "overscroll-behavior-x", v) }
+  }
+  if (strStartsWith(s, "overscroll-y-")) {
+    val v = strSlice(s, 13u64, s.len)
+    if (inWordList(v, "|auto|contain|none|")) { return decl1(arena, "overscroll-behavior-y", v) }
+  }
+  if (strStartsWith(s, "overscroll-")) {
+    val v = strSlice(s, 11u64, s.len)
+    if (inWordList(v, "|auto|contain|none|")) { return decl1(arena, "overscroll-behavior", v) }
+  }
   if (s == "scroll-auto") { return decl1(arena, "scroll-behavior", "auto") }
   if (s == "scroll-smooth") { return decl1(arena, "scroll-behavior", "smooth") }
 
@@ -574,18 +609,23 @@ fun compileLayoutFunctional(cand: &Candidate, theme: &Theme, arena: &mut AstAren
     return null
   }
 
-  // Line clamp
+  // Line clamp (resolve `--line-clamp-*` from theme BEFORE static `none` fallback!)
   if (!neg && base == "line-clamp") {
     if (mod.kind != ModKind.None || cv.kind == CandValKind.None) { return null }
-    if (cv.kind == CandValKind.Named && cv.value == "none") {
+    if (cv.kind == CandValKind.Arbitrary) {
+      return decl4(arena, "overflow", "hidden", "display", "-webkit-box", "-webkit-box-orient", "vertical", "-webkit-line-clamp", cv.value.share())
+    }
+    val th = theme.resolveOne(cv.value.share(), "--line-clamp")
+    if (th != null) {
+      return decl4(arena, "overflow", "hidden", "display", "-webkit-box", "-webkit-box-orient", "vertical", "-webkit-line-clamp", th)
+    }
+    if (isNonNegInt(cv.value)) {
+      return decl4(arena, "overflow", "hidden", "display", "-webkit-box", "-webkit-box-orient", "vertical", "-webkit-line-clamp", cv.value.share())
+    }
+    if (cv.value == "none") {
       return decl4(arena, "overflow", "visible", "display", "block", "-webkit-box-orient", "horizontal", "-webkit-line-clamp", "unset")
     }
-    val v = if (cv.kind == CandValKind.Arbitrary) { cv.value.share() }
-      else {
-        theme.resolveOne(cv.value.share(), "--line-clamp")
-          ?: (if (isNonNegInt(cv.value)) { cv.value.share() } else { return null })
-      }
-    return decl4(arena, "overflow", "hidden", "display", "-webkit-box", "-webkit-box-orient", "vertical", "-webkit-line-clamp", v)
+    return null
   }
 
   // Aspect ratio
@@ -744,7 +784,7 @@ fun compileLayoutFunctional(cand: &Candidate, theme: &Theme, arena: &mut AstAren
 
   // Space-x / Space-y (neg)
   if (base == "space-x" || base == "space-y") {
-    val v = resolveSpacingValue(cv, mod, theme, neg, false, "--spacing", "", "") ?: return null
+    val v = resolveSpacingValue(cv, mod, theme, neg, false, "--space", "--spacing", "") ?: return null
     return emitSpaceUtility(arena, base == "space-y", v)
   }
 
