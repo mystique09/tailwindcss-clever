@@ -1,0 +1,1076 @@
+package tailwindcss
+
+// LightningCSS-style CSS optimization and browser-lowering pass:
+// 1. CSS nesting flattening & conditional at-rule bubbling (`flattenCssNesting`)
+// 2. Media query Level 4 range lowering (`lowerMediaQueryRanges`)
+// 3. Browser vendor prefixing with deduplication & mask-composite translation (`addVendorPrefixes`)
+// 4. Adjacent identical conditional at-rule merging (`mergeAdjacentAtRules`)
+// 5. Safe declaration value minification when `minify == true` (`minifyDeclValues`)
+
+// ---- Pure Formalizable Constants & Predicates ----
+
+// Media query range comparison operator tags
+const RANGE_OP_NONE: U32 = 0u32
+const RANGE_OP_GE: U32 = 1u32 // >=  -> (min-*: X)
+const RANGE_OP_LE: U32 = 2u32 // <=  -> (max-*: X)
+const RANGE_OP_LT: U32 = 3u32 // <   -> not all and (min-*: X) / (not (min-*: X))
+const RANGE_OP_GT: U32 = 4u32 // >   -> not all and (max-*: X) / (not (max-*: X))
+
+// Whether a media range operator lowers to a negated media condition (`<` or `>`).
+inline fun rangeOpNeedsNot(op: U32): Bool = op == RANGE_OP_LT || op == RANGE_OP_GT
+
+// Whether a media range operator maps to `min-*` (`>=` or `<`) rather than `max-*` (`<=` or `>`).
+inline fun rangeOpIsMin(op: U32): Bool = op == RANGE_OP_GE || op == RANGE_OP_LT
+
+// Logical complement of a media range operator: `>=` <-> `<`, `<=` <-> `>`.
+inline fun rangeOpNegate(op: U32): U32 =
+  if (op == RANGE_OP_GE) { RANGE_OP_LT }
+  else if (op == RANGE_OP_LT) { RANGE_OP_GE }
+  else if (op == RANGE_OP_LE) { RANGE_OP_GT }
+  else if (op == RANGE_OP_GT) { RANGE_OP_LE }
+  else { RANGE_OP_NONE }
+
+// Reversed-operand direction flip: `X <= width` <-> `width >= X`, `X < width` <-> `width > X`.
+inline fun rangeOpFlip(op: U32): U32 =
+  if (op == RANGE_OP_GE) { RANGE_OP_LE }
+  else if (op == RANGE_OP_LE) { RANGE_OP_GE }
+  else if (op == RANGE_OP_LT) { RANGE_OP_GT }
+  else if (op == RANGE_OP_GT) { RANGE_OP_LT }
+  else { RANGE_OP_NONE }
+
+// Standard CSS `mask-composite` keyword tags -> `-webkit-mask-composite` Porter-Duff tags
+const MASK_COMP_OTHER: U32 = 0u32
+const MASK_COMP_INTERSECT: U32 = 1u32
+const MASK_COMP_ADD: U32 = 2u32
+const MASK_COMP_SUBTRACT: U32 = 3u32
+const MASK_COMP_EXCLUDE: U32 = 4u32
+
+const WEBKIT_MASK_COMP_OTHER: U32 = 0u32
+const WEBKIT_MASK_COMP_SOURCE_IN: U32 = 1u32
+const WEBKIT_MASK_COMP_SOURCE_OVER: U32 = 2u32
+const WEBKIT_MASK_COMP_SOURCE_OUT: U32 = 3u32
+const WEBKIT_MASK_COMP_XOR: U32 = 4u32
+
+inline fun mapMaskCompositeTag(stdTag: U32): U32 =
+  if (stdTag == MASK_COMP_INTERSECT) { WEBKIT_MASK_COMP_SOURCE_IN }
+  else if (stdTag == MASK_COMP_ADD) { WEBKIT_MASK_COMP_SOURCE_OVER }
+  else if (stdTag == MASK_COMP_SUBTRACT) { WEBKIT_MASK_COMP_SOURCE_OUT }
+  else if (stdTag == MASK_COMP_EXCLUDE) { WEBKIT_MASK_COMP_XOR }
+  else { WEBKIT_MASK_COMP_OTHER }
+
+// Whether two ASCII bytes represent the same hexadecimal nibble (case-insensitive).
+inline fun hexPairEqual(a: U8, b: U8): Bool =
+  isHexDigit(a) && isHexDigit(b) && lowerByte(a) == lowerByte(b)
+
+// Whether a 6-digit hex color `#r1r2g1g2b1b2` shortens losslessly to `#rgb`.
+inline fun canShortenHex6(r1: U8, r2: U8, g1: U8, g2: U8, b1: U8, b2: U8): Bool =
+  hexPairEqual(r1, r2) && hexPairEqual(g1, g2) && hexPairEqual(b1, b2)
+
+// Whether an 8-digit hex color `#r1r2g1g2b1b2a1a2` shortens losslessly to `#rgba`.
+inline fun canShortenHex8(r1: U8, r2: U8, g1: U8, g2: U8, b1: U8, b2: U8, a1: U8, a2: U8): Bool =
+  canShortenHex6(r1, r2, g1, g2, b1, b2) && hexPairEqual(a1, a2)
+
+// Delimiter bytes that may safely precede a numeric literal (or sign) when stripping leading `0.`.
+inline fun isNumberDelimByte(c: U8): Bool =
+  c == 0u8 || isAsciiWs(c) || c == 40u8 || c == 44u8 || c == 47u8
+
+// Whether `0.<digit>` preceded by `prev` (and `prevPrev` before `prev`) may drop its leading `0`.
+inline fun canStripLeadingZero(prev: U8, prevPrev: U8): Bool =
+  isNumberDelimByte(prev) || ((prev == 45u8 || prev == 43u8) && isNumberDelimByte(prevPrev))
+
+// ---- Shared Scanning Helpers ----
+
+// Find the index of the matching `)` for an opening `(` at `openIdx` (respecting quotes & escapes).
+private fun findMatchingParen(s: &String, openIdx: U64): U64? {
+  val b = s.utf8
+  val n = b.len
+  if (openIdx >= n || b[openIdx] != 40u8) { return null }
+  var depth = 0u64
+  var i = openIdx
+  while (i < n) decreases (n - i) {
+    val c = b[i]
+    if (c == 92u8) {
+      i = if (i + 2u64 <= n) { i + 2u64 } else { n }
+    } else if (c == 39u8 || c == 34u8) {
+      val q = c
+      i = i + 1u64
+      while (i < n) decreases (n - i) {
+        val qc = b[i]
+        if (qc == 92u8) {
+          i = if (i + 2u64 <= n) { i + 2u64 } else { n }
+        } else if (qc == q) {
+          i = i + 1u64
+          break
+        } else {
+          i = i + 1u64
+        }
+      }
+    } else if (c == 40u8) {
+      depth = depth + 1u64
+      i = i + 1u64
+    } else if (c == 41u8) {
+      if (depth > 0u64) {
+        depth = depth - 1u64
+        if (depth == 0u64) { return i }
+      }
+      i = i + 1u64
+    } else {
+      i = i + 1u64
+    }
+  }
+  null
+}
+
+// Check whether a selector contains an unescaped `&` outside quotes.
+private fun hasUnescapedAmpersand(sel: &String): Bool {
+  val b = sel.utf8
+  val n = b.len
+  var i = 0u64
+  while (i < n) decreases (n - i) {
+    val c = b[i]
+    if (c == 92u8) {
+      i = if (i + 2u64 <= n) { i + 2u64 } else { n }
+    } else if (c == 39u8 || c == 34u8) {
+      val q = c
+      i = i + 1u64
+      while (i < n) decreases (n - i) {
+        val qc = b[i]
+        if (qc == 92u8) {
+          i = if (i + 2u64 <= n) { i + 2u64 } else { n }
+        } else if (qc == q) {
+          i = i + 1u64
+          break
+        } else {
+          i = i + 1u64
+        }
+      }
+    } else if (c == 38u8) {
+      return true
+    } else {
+      i = i + 1u64
+    }
+  }
+  false
+}
+
+// Replace unescaped `&` outside quotes with `replacement`.
+private fun replaceUnescapedAmpersand(sel: &String, replacement: &String): String {
+  val b = sel.utf8
+  val n = b.len
+  var out = strBufCap(n + replacement.len)
+  var i = 0u64
+  while (i < n) decreases (n - i) {
+    val c = b[i]
+    if (c == 92u8) {
+      out.pushByte(c)
+      if (i + 1u64 < n) {
+        out.pushByte(b[i + 1u64])
+        i = i + 2u64
+      } else {
+        i = i + 1u64
+      }
+    } else if (c == 39u8 || c == 34u8) {
+      val q = c
+      out.pushByte(c)
+      i = i + 1u64
+      while (i < n) decreases (n - i) {
+        val qc = b[i]
+        out.pushByte(qc)
+        if (qc == 92u8 && i + 1u64 < n) {
+          out.pushByte(b[i + 1u64])
+          i = i + 2u64
+        } else if (qc == q) {
+          i = i + 1u64
+          break
+        } else {
+          i = i + 1u64
+        }
+      }
+    } else if (c == 38u8) {
+      out.pushStr(replacement)
+      i = i + 1u64
+    } else {
+      out.pushByte(c)
+      i = i + 1u64
+    }
+  }
+  out.intoString()
+}
+
+// ---- Pass 1: CSS Nesting Flattening (`flattenCssNesting`) ----
+
+private fun isConditionalAtRule(name: &String): Bool =
+  inWordList(name, "|@media|@supports|@container|@starting-style|@layer|@scope|")
+
+private fun isOpaqueAtRule(name: &String): Bool =
+  inWordList(name, "|@keyframes|@-webkit-keyframes|@property|@font-face|@counter-style|")
+
+// Check whether a selector contains top-level whitespace or combinators outside (), [], quotes, escapes.
+private fun hasTopLevelCombinator(sel: &String): Bool {
+  val b = sel.utf8
+  val n = b.len
+  var depth = 0u64
+  var i = 0u64
+  while (i < n) decreases (n - i) {
+    val c = b[i]
+    if (c == 92u8) {
+      i = if (i + 2u64 <= n) { i + 2u64 } else { n }
+    } else if (c == 39u8 || c == 34u8) {
+      val q = c
+      i = i + 1u64
+      while (i < n) decreases (n - i) {
+        val qc = b[i]
+        if (qc == 92u8) {
+          i = if (i + 2u64 <= n) { i + 2u64 } else { n }
+        } else if (qc == q) {
+          i = i + 1u64
+          break
+        } else {
+          i = i + 1u64
+        }
+      }
+    } else if (c == 40u8 || c == 91u8) {
+      depth = depth + 1u64
+      i = i + 1u64
+    } else if (c == 41u8 || c == 93u8) {
+      if (depth > 0u64) { depth = depth - 1u64 }
+      i = i + 1u64
+    } else if (depth == 0u64 && (isAsciiWs(c) || c == 62u8 || c == 43u8 || c == 126u8)) {
+      return true
+    } else {
+      i = i + 1u64
+    }
+  }
+  false
+}
+
+// Combine a single trimmed parent selector `p` with a single trimmed child selector `c`.
+private fun combineSelectorPair(p: &String, c: &String): String {
+  if (p.len == 0u64) { return c.share() }
+  if (c.len == 0u64) { return p.share() }
+
+  // LightningCSS simplification for Tailwind group / peer / ancestor-is variants:
+  // `p` + `&:is(<prefix> *)` (single selector inside `:is(...)`, compound `p` with no `::`) -> `:is(<prefix> <p>)`
+  if (strStartsWith(c, "&:is(") && strEndsWith(c, ")") && !strContains(p, "::") && !hasTopLevelCombinator(p)) {
+    val closeIdx = findMatchingParen(c, 4u64)
+    if (closeIdx != null && closeIdx == c.len - 1u64) {
+      val inner = strTrim(strSlice(c, 5u64, c.len - 1u64))
+      if (inner.len >= 3u64 && strEndsWith(inner, " *") &&
+          segment(inner, 44u8).len == 1u64 && !hasUnescapedAmpersand(inner)) {
+        val prefix = strTrimEnd(strSlice(inner, 0u64, inner.len - 2u64))
+        if (prefix.len > 0u64) {
+          return ":is(${prefix} ${p})"
+        }
+      }
+    }
+  }
+
+  if (hasUnescapedAmpersand(c)) {
+    return replaceUnescapedAmpersand(c, p)
+  }
+
+  "${p} ${c}"
+}
+
+// Combine potentially comma-separated parent and child selector lists.
+fun combineSelectors(parentSel: &String, childSel: &String): String {
+  val parents = segment(parentSel, 44u8)
+  val children = segment(childSel, 44u8)
+  var combined = Buf<String>()
+  for (pi in 0u64 until parents.len) {
+    val p = strTrim(parents[pi])
+    if (p.len > 0u64) {
+      for (ci in 0u64 until children.len) {
+        val c = strTrim(children[ci])
+        if (c.len > 0u64) {
+          combined.push(combineSelectorPair(p, c))
+        }
+      }
+    }
+  }
+  if (combined.len == 0u64) {
+    return if (childSel.len > 0u64) { childSel.share() } else { parentSel.share() }
+  }
+  strJoin(combined, ", ")
+}
+
+private fun flattenRuleChildren(
+  arena: &mut AstArena,
+  parentSel: &String,
+  children: &Buf<U64>,
+  out: &mut Buf<U64>,
+  fuel: U64,
+) decreases (fuel) {
+  if (fuel == 0u64) {
+    if (children.len > 0u64) {
+      out.push(arena.addRule(parentSel.share(), children.share()))
+    }
+    return
+  }
+
+  var curDecls = Buf<U64>()
+  val n = children.len
+  for (i in 0u64 until n) {
+    val cid = children[i]
+    val cnode = arena.nodes[cid].share()
+    when (cnode.kind) {
+      NodeKind.Declaration -> {
+        curDecls.push(cid)
+      }
+      NodeKind.Comment -> {
+        if (curDecls.len > 0u64) {
+          curDecls.push(cid)
+        } else {
+          out.push(cid)
+        }
+      }
+      NodeKind.Rule -> {
+        if (curDecls.len > 0u64) {
+          out.push(arena.addRule(parentSel.share(), curDecls))
+          curDecls = Buf<U64>()
+        }
+        val combinedSel = combineSelectors(parentSel, cnode.name)
+        flattenRuleChildren(arena, combinedSel, cnode.children, out, fuel - 1u64)
+      }
+      NodeKind.AtRule -> {
+        if (cnode.children.len > 0u64 && isConditionalAtRule(cnode.name)) {
+          if (curDecls.len > 0u64) {
+            out.push(arena.addRule(parentSel.share(), curDecls))
+            curDecls = Buf<U64>()
+          }
+          var innerFlattened = Buf<U64>()
+          flattenRuleChildren(arena, parentSel, cnode.children, innerFlattened, fuel - 1u64)
+          if (innerFlattened.len > 0u64) {
+            out.push(arena.addAtRule(cnode.name.share(), cnode.value.share(), innerFlattened))
+          }
+        } else {
+          curDecls.push(cid)
+        }
+      }
+      NodeKind.AtRoot -> {
+        curDecls.push(cid)
+      }
+      NodeKind.Context -> {
+        curDecls.push(cid)
+      }
+    }
+  }
+
+  if (curDecls.len > 0u64) {
+    out.push(arena.addRule(parentSel.share(), curDecls))
+  }
+}
+
+private fun flattenNodeList(arena: &mut AstArena, nodeIds: &Buf<U64>, fuel: U64): Buf<U64> decreases (fuel) {
+  if (fuel == 0u64) { return nodeIds.share() }
+  var out = Buf<U64>()
+  for (i in 0u64 until nodeIds.len) {
+    val id = nodeIds[i]
+    val node = arena.nodes[id].share()
+    when (node.kind) {
+      NodeKind.Rule -> {
+        // Fast path: rule with no nested Rule or conditional AtRule stays untouched with zero allocations
+        var hasNesting = false
+        for (ci in 0u64 until node.children.len) {
+          val cn = arena.nodes[node.children[ci]].share()
+          if (cn.kind == NodeKind.Rule ||
+              (cn.kind == NodeKind.AtRule && cn.children.len > 0u64 && isConditionalAtRule(cn.name))) {
+            hasNesting = true
+            break
+          }
+        }
+        if (!hasNesting) {
+          if (node.children.len > 0u64) {
+            out.push(id)
+          }
+        } else {
+          flattenRuleChildren(arena, node.name, node.children, out, fuel - 1u64)
+        }
+      }
+      NodeKind.AtRule -> {
+        if (isOpaqueAtRule(node.name) || node.children.len == 0u64) {
+          out.push(id)
+        } else {
+          val flatKids = flattenNodeList(arena, node.children, fuel - 1u64)
+          val keepEmpty = node.name == "@layer"
+          if (flatKids.len > 0u64 || keepEmpty) {
+            arena.setChildren(id, flatKids)
+            out.push(id)
+          }
+        }
+      }
+      NodeKind.Declaration -> out.push(id)
+      NodeKind.Comment -> out.push(id)
+      NodeKind.AtRoot -> out.push(id)
+      NodeKind.Context -> out.push(id)
+    }
+  }
+  out
+}
+
+fun flattenCssNesting(arena: &mut AstArena, nodeIds: &Buf<U64>): Buf<U64> =
+  flattenNodeList(arena, nodeIds, 64u64)
+
+// ---- Pass 2: Media Query Range Lowering (`lowerMediaQueryRanges`) ----
+
+data RangeParts(
+  val ok: Bool,
+  val feature: String,
+  val op: U32,
+  val value: String,
+)
+
+data DoubleRangeParts(
+  val ok: Bool,
+  val feature: String,
+  val op1: U32,
+  val val1: String,
+  val op2: U32,
+  val val2: String,
+)
+
+private fun isRangeFeatureName(low: &String): Bool =
+  low == "width" || low == "height"
+
+// Scan top-level comparison operators (`>=`, `<=`, `<`, `>`) outside parens/quotes inside a range expression.
+private fun scanTopLevelRangeOps(
+  inner: &String,
+  opPos: &mut Buf<U64>,
+  opLen: &mut Buf<U64>,
+  opKind: &mut Buf<U32>,
+) {
+  val b = inner.utf8
+  val n = b.len
+  var depth = 0u64
+  var i = 0u64
+  while (i < n) decreases (n - i) {
+    val c = b[i]
+    if (c == 92u8) {
+      i = if (i + 2u64 <= n) { i + 2u64 } else { n }
+    } else if (c == 39u8 || c == 34u8) {
+      val q = c
+      i = i + 1u64
+      while (i < n) decreases (n - i) {
+        val qc = b[i]
+        if (qc == 92u8) {
+          i = if (i + 2u64 <= n) { i + 2u64 } else { n }
+        } else if (qc == q) {
+          i = i + 1u64
+          break
+        } else {
+          i = i + 1u64
+        }
+      }
+    } else if (c == 40u8) {
+      depth = depth + 1u64
+      i = i + 1u64
+    } else if (c == 41u8) {
+      if (depth > 0u64) { depth = depth - 1u64 }
+      i = i + 1u64
+    } else if (depth == 0u64 && c == 62u8) { // '>' or '>='
+      if (i + 1u64 < n && b[i + 1u64] == 61u8) {
+        opPos.push(i)
+        opLen.push(2u64)
+        opKind.push(RANGE_OP_GE)
+        i = i + 2u64
+      } else {
+        opPos.push(i)
+        opLen.push(1u64)
+        opKind.push(RANGE_OP_GT)
+        i = i + 1u64
+      }
+    } else if (depth == 0u64 && c == 60u8) { // '<' or '<='
+      if (i + 1u64 < n && b[i + 1u64] == 61u8) {
+        opPos.push(i)
+        opLen.push(2u64)
+        opKind.push(RANGE_OP_LE)
+        i = i + 2u64
+      } else {
+        opPos.push(i)
+        opLen.push(1u64)
+        opKind.push(RANGE_OP_LT)
+        i = i + 1u64
+      }
+    } else {
+      i = i + 1u64
+    }
+  }
+}
+
+private fun parseSingleRange(inner: &String): RangeParts {
+  var opPos = Buf<U64>()
+  var opLen = Buf<U64>()
+  var opKind = Buf<U32>()
+  scanTopLevelRangeOps(inner, opPos, opLen, opKind)
+  if (opPos.len != 1u64) {
+    return RangeParts(false, "", RANGE_OP_NONE, "")
+  }
+  val pos = opPos[0]
+  val len = opLen[0]
+  val op = opKind[0]
+  val lhs = strTrim(strSlice(inner, 0u64, pos))
+  val rhs = strTrim(strSlice(inner, pos + len, inner.len))
+  if (lhs.len == 0u64 || rhs.len == 0u64) {
+    return RangeParts(false, "", RANGE_OP_NONE, "")
+  }
+  val lhsLow = strToLowerAscii(lhs)
+  if (isRangeFeatureName(lhsLow)) {
+    return RangeParts(true, lhsLow, op, rhs)
+  }
+  val rhsLow = strToLowerAscii(rhs)
+  if (isRangeFeatureName(rhsLow)) {
+    return RangeParts(true, rhsLow, rangeOpFlip(op), lhs)
+  }
+  RangeParts(false, "", RANGE_OP_NONE, "")
+}
+
+private fun parseDoubleRange(inner: &String): DoubleRangeParts {
+  var opPos = Buf<U64>()
+  var opLen = Buf<U64>()
+  var opKind = Buf<U32>()
+  scanTopLevelRangeOps(inner, opPos, opLen, opKind)
+  if (opPos.len != 2u64) {
+    return DoubleRangeParts(false, "", RANGE_OP_NONE, "", RANGE_OP_NONE, "")
+  }
+  val p1 = opPos[0]
+  val l1 = opLen[0]
+  val o1 = opKind[0]
+  val p2 = opPos[1]
+  val l2 = opLen[1]
+  val o2 = opKind[1]
+  val left = strTrim(strSlice(inner, 0u64, p1))
+  val mid = strTrim(strSlice(inner, p1 + l1, p2))
+  val right = strTrim(strSlice(inner, p2 + l2, inner.len))
+  if (left.len == 0u64 || mid.len == 0u64 || right.len == 0u64) {
+    return DoubleRangeParts(false, "", RANGE_OP_NONE, "", RANGE_OP_NONE, "")
+  }
+  val midLow = strToLowerAscii(mid)
+  if (!isRangeFeatureName(midLow)) {
+    return DoubleRangeParts(false, "", RANGE_OP_NONE, "", RANGE_OP_NONE, "")
+  }
+  DoubleRangeParts(true, midLow, rangeOpFlip(o1), left, o2, right)
+}
+
+private fun formatRangeBound(feature: &String, op: U32, value: &String): String {
+  val pfx = if (rangeOpIsMin(op)) { "min-" } else { "max-" }
+  "(${pfx}${feature}: ${value})"
+}
+
+private fun formatRangeStandalone(feature: &String, op: U32, value: &String): String {
+  val bound = formatRangeBound(feature, op, value)
+  if (rangeOpNeedsNot(op)) { "not all and ${bound}" } else { bound }
+}
+
+private fun formatRangeInline(feature: &String, op: U32, value: &String): String {
+  val bound = formatRangeBound(feature, op, value)
+  if (rangeOpNeedsNot(op)) { "(not ${bound})" } else { bound }
+}
+
+// Match `not (<inner>)` (case-insensitive `not` + whitespace + balanced single parenthesized group).
+private fun extractNegatedParenInner(s: &String): String? {
+  val b = s.utf8
+  val n = b.len
+  if (n < 6u64) { return null }
+  if (lowerByte(b[0]) != 110u8 || lowerByte(b[1]) != 111u8 || lowerByte(b[2]) != 116u8) {
+    return null
+  }
+  if (!isAsciiWs(b[3])) { return null }
+  var pos = 3u64
+  while (pos < n && isAsciiWs(b[pos])) decreases (n - pos) {
+    pos = pos + 1u64
+  }
+  if (pos >= n || b[pos] != 40u8) { return null }
+  val closeIdx = findMatchingParen(s, pos)
+  if (closeIdx == null || closeIdx != n - 1u64) { return null }
+  strTrim(strSlice(s, pos + 1u64, n - 1u64))
+}
+
+private fun lowerMediaQueryInline(s: &String, fuel: U64): String decreases (fuel) {
+  if (fuel == 0u64 || (!strContainsByte(s, 60u8) && !strContainsByte(s, 62u8))) {
+    return s.share()
+  }
+  val b = s.utf8
+  val n = b.len
+  var out = strBufCap(n + 16u64)
+  var i = 0u64
+  while (i < n) decreases (n - i) {
+    val c = b[i]
+    if (c == 92u8) {
+      out.pushByte(c)
+      if (i + 1u64 < n) {
+        out.pushByte(b[i + 1u64])
+        i = i + 2u64
+      } else {
+        i = i + 1u64
+      }
+    } else if (c == 39u8 || c == 34u8) {
+      val q = c
+      out.pushByte(c)
+      i = i + 1u64
+      while (i < n) decreases (n - i) {
+        val qc = b[i]
+        out.pushByte(qc)
+        if (qc == 92u8 && i + 1u64 < n) {
+          out.pushByte(b[i + 1u64])
+          i = i + 2u64
+        } else if (qc == q) {
+          i = i + 1u64
+          break
+        } else {
+          i = i + 1u64
+        }
+      }
+    } else if (c == 40u8) {
+      val closeOpt = findMatchingParen(s, i)
+      if (closeOpt != null) {
+        val closeIdx = closeOpt
+        val rawInner = strSlice(s, i + 1u64, closeIdx)
+        val trimmedInner = strTrim(rawInner)
+        val sr = parseSingleRange(trimmedInner)
+        if (sr.ok) {
+          out.pushStr(formatRangeInline(sr.feature, sr.op, sr.value))
+        } else {
+          val negInnerOpt = extractNegatedParenInner(trimmedInner)
+          var handledNeg = false
+          if (negInnerOpt != null) {
+            val negInner = negInnerOpt
+            val nsr = parseSingleRange(negInner)
+            if (nsr.ok) {
+              out.pushStr(formatRangeInline(nsr.feature, rangeOpNegate(nsr.op), nsr.value))
+              handledNeg = true
+            }
+          }
+          if (!handledNeg) {
+            val dr = parseDoubleRange(trimmedInner)
+            if (dr.ok) {
+              val p1 = formatRangeInline(dr.feature, dr.op1, dr.val1)
+              val p2 = formatRangeInline(dr.feature, dr.op2, dr.val2)
+              out.pushStr("(${p1} and ${p2})")
+            } else {
+              out.pushByte(40u8)
+              out.pushStr(lowerMediaQueryInline(rawInner, fuel - 1u64))
+              out.pushByte(41u8)
+            }
+          }
+        }
+        i = closeIdx + 1u64
+      } else {
+        out.pushByte(c)
+        i = i + 1u64
+      }
+    } else {
+      out.pushByte(c)
+      i = i + 1u64
+    }
+  }
+  out.intoString()
+}
+
+private fun lowerSingleMediaQuery(queryRaw: &String): String {
+  val q = strTrim(queryRaw)
+  if (q.len == 0u64 || (!strContainsByte(q, 60u8) && !strContainsByte(q, 62u8))) {
+    return q
+  }
+
+  // Standalone parenthesized condition: `(width >= 48rem)`, `(width < 48rem)`, `(40rem <= width < 64rem)`
+  if (strByte(q, 0u64) == 40u8) {
+    val closeIdx = findMatchingParen(q, 0u64)
+    if (closeIdx != null && closeIdx == q.len - 1u64) {
+      val inner = strTrim(strSlice(q, 1u64, q.len - 1u64))
+      val sr = parseSingleRange(inner)
+      if (sr.ok) {
+        return formatRangeStandalone(sr.feature, sr.op, sr.value)
+      }
+      val dr = parseDoubleRange(inner)
+      if (dr.ok) {
+        val p1 = formatRangeInline(dr.feature, dr.op1, dr.val1)
+        val p2 = formatRangeInline(dr.feature, dr.op2, dr.val2)
+        return "${p1} and ${p2}"
+      }
+    }
+  }
+
+  // Standalone negated range: `not (width >= 48rem)` -> `not all and (min-width: 48rem)`,
+  // `not (width < 48rem)` -> `(min-width: 48rem)`
+  val negInnerOpt = extractNegatedParenInner(q)
+  if (negInnerOpt != null) {
+    val negInner = negInnerOpt
+    val nsr = parseSingleRange(negInner)
+    if (nsr.ok) {
+      return formatRangeStandalone(nsr.feature, rangeOpNegate(nsr.op), nsr.value)
+    }
+  }
+
+  // Compound media query: `screen and (width >= 48rem)`, `(width >= 40rem) and (width < 64rem)`
+  lowerMediaQueryInline(q, 32u64)
+}
+
+fun lowerMediaQueryParams(params: &String): String {
+  if (!strContainsByte(params, 60u8) && !strContainsByte(params, 62u8)) {
+    return params.share()
+  }
+  val parts = segment(params, 44u8)
+  if (parts.len == 1u64) {
+    return lowerSingleMediaQuery(parts[0])
+  }
+  var out = Buf<String>()
+  for (i in 0u64 until parts.len) {
+    out.push(lowerSingleMediaQuery(parts[i]))
+  }
+  strJoin(out, ", ")
+}
+
+private fun lowerMediaRangesWalk(arena: &mut AstArena, nodeIds: &Buf<U64>, fuel: U64) decreases (fuel) {
+  if (fuel == 0u64) { return }
+  for (i in 0u64 until nodeIds.len) {
+    val id = nodeIds[i]
+    val node = arena.nodes[id].share()
+    if (node.kind == NodeKind.AtRule) {
+      if (node.name == "@media") {
+        val lowered = lowerMediaQueryParams(node.value)
+        if (lowered != node.value) {
+          arena.setNodeValue(id, lowered)
+        }
+      }
+      if (node.children.len > 0u64 && !isOpaqueAtRule(node.name)) {
+        lowerMediaRangesWalk(arena, node.children, fuel - 1u64)
+      }
+    } else if (node.kind == NodeKind.Rule && node.children.len > 0u64) {
+      lowerMediaRangesWalk(arena, node.children, fuel - 1u64)
+    }
+  }
+}
+
+fun lowerMediaQueryRanges(arena: &mut AstArena, nodeIds: &Buf<U64>): Buf<U64> {
+  lowerMediaRangesWalk(arena, nodeIds, 64u64)
+  nodeIds.share()
+}
+
+// ---- Pass 3: Vendor Prefixing (`addVendorPrefixes`) ----
+
+private fun needsWebkitPrefixProp(propLower: &String): Bool =
+  inWordList(propLower, "|user-select|backdrop-filter|hyphens|box-decoration-break|clip-path|background-clip|mask-image|mask-size|mask-position|mask-repeat|mask-clip|mask-origin|mask-composite|")
+
+private fun maskCompositeKeywordTag(tokLower: &String): U32 =
+  if (tokLower == "intersect") { MASK_COMP_INTERSECT }
+  else if (tokLower == "add") { MASK_COMP_ADD }
+  else if (tokLower == "subtract") { MASK_COMP_SUBTRACT }
+  else if (tokLower == "exclude") { MASK_COMP_EXCLUDE }
+  else { MASK_COMP_OTHER }
+
+private fun webkitMaskCompositeFromTag(tag: U32, fallback: &String): String =
+  if (tag == WEBKIT_MASK_COMP_SOURCE_IN) { "source-in" }
+  else if (tag == WEBKIT_MASK_COMP_SOURCE_OVER) { "source-over" }
+  else if (tag == WEBKIT_MASK_COMP_SOURCE_OUT) { "source-out" }
+  else if (tag == WEBKIT_MASK_COMP_XOR) { "xor" }
+  else { fallback.share() }
+
+fun translateMaskCompositeValue(valStr: &String): String {
+  val parts = segment(valStr, 44u8)
+  if (parts.len == 1u64) {
+    val t = strTrim(parts[0])
+    val tag = mapMaskCompositeTag(maskCompositeKeywordTag(strToLowerAscii(t)))
+    return webkitMaskCompositeFromTag(tag, t)
+  }
+  var out = Buf<String>()
+  for (i in 0u64 until parts.len) {
+    val t = strTrim(parts[i])
+    val tag = mapMaskCompositeTag(maskCompositeKeywordTag(strToLowerAscii(t)))
+    out.push(webkitMaskCompositeFromTag(tag, t))
+  }
+  strJoin(out, ", ")
+}
+
+private fun ruleHasDeclProp(arena: &AstArena, children: &Buf<U64>, propLower: &String): Bool {
+  for (i in 0u64 until children.len) {
+    val cn = arena.nodes[children[i]].share()
+    if (cn.kind == NodeKind.Declaration && strToLowerAscii(cn.name) == propLower) {
+      return true
+    }
+  }
+  false
+}
+
+private fun addVendorPrefixesWalk(arena: &mut AstArena, nodeIds: &Buf<U64>, fuel: U64) decreases (fuel) {
+  if (fuel == 0u64) { return }
+  for (i in 0u64 until nodeIds.len) {
+    val id = nodeIds[i]
+    val node = arena.nodes[id].share()
+    if (node.kind == NodeKind.Rule) {
+      // Fast check: skip allocating a new child list when no declaration needs prefixing
+      var anyCandidate = false
+      var hasNestedContainers = false
+      for (ci in 0u64 until node.children.len) {
+        val cn = arena.nodes[node.children[ci]].share()
+        if (cn.kind == NodeKind.Declaration) {
+          val propLow = strToLowerAscii(cn.name)
+          if (needsWebkitPrefixProp(propLow)) {
+            anyCandidate = true
+          }
+        } else if (cn.kind == NodeKind.Rule || cn.kind == NodeKind.AtRule) {
+          hasNestedContainers = true
+        }
+      }
+      if (anyCandidate) {
+        var newKids = Buf<U64>()
+        var changed = false
+        for (ci in 0u64 until node.children.len) {
+          val cid = node.children[ci]
+          val cn = arena.nodes[cid].share()
+          if (cn.kind == NodeKind.Declaration) {
+            val propLow = strToLowerAscii(cn.name)
+            if (needsWebkitPrefixProp(propLow)) {
+              var shouldAdd = true
+              var pfxVal = cn.value.share()
+              if (propLow == "background-clip") {
+                if (strToLowerAscii(strTrim(cn.value)) != "text") {
+                  shouldAdd = false
+                }
+              } else if (propLow == "mask-composite") {
+                pfxVal = translateMaskCompositeValue(cn.value)
+              }
+              if (shouldAdd) {
+                val pfxProp = "-webkit-${propLow}"
+                if (!ruleHasDeclProp(arena, node.children, pfxProp)) {
+                  newKids.push(arena.addDecl(pfxProp, pfxVal, cn.important))
+                  changed = true
+                }
+              }
+            }
+          }
+          newKids.push(cid)
+        }
+        if (changed) {
+          arena.setChildren(id, newKids)
+        }
+      }
+      if (hasNestedContainers) {
+        val latest = arena.nodes[id].share()
+        addVendorPrefixesWalk(arena, latest.children, fuel - 1u64)
+      }
+    } else if (node.kind == NodeKind.AtRule) {
+      // Skip `@property`, `@font-face`, `@counter-style`; DO walk `@keyframes` steps (normal decls inside step Rules)
+      val skipAt = node.name == "@property" || node.name == "@font-face" || node.name == "@counter-style"
+      if (!skipAt && node.children.len > 0u64) {
+        addVendorPrefixesWalk(arena, node.children, fuel - 1u64)
+      }
+    }
+  }
+}
+
+fun addVendorPrefixes(arena: &mut AstArena, nodeIds: &Buf<U64>): Buf<U64> {
+  addVendorPrefixesWalk(arena, nodeIds, 64u64)
+  nodeIds.share()
+}
+
+// ---- Pass 4: Adjacent Identical At-Rule Merging (`mergeAdjacentAtRules`) ----
+
+private fun isMergeableAtRule(name: &String): Bool =
+  inWordList(name, "|@media|@supports|@container|@starting-style|")
+
+private fun mergeAdjacentAtRulesRec(arena: &mut AstArena, nodeIds: &Buf<U64>, fuel: U64): Buf<U64> decreases (fuel) {
+  if (fuel == 0u64) { return nodeIds.share() }
+  val n = nodeIds.len
+  var out = Buf<U64>()
+  var i = 0u64
+  while (i < n) decreases (n - i) {
+    val id = nodeIds[i]
+    val node = arena.nodes[id].share()
+    if (node.kind == NodeKind.AtRule && isMergeableAtRule(node.name) && node.children.len > 0u64) {
+      var j = i + 1u64
+      while (j < n) decreases (n - j) {
+        val nextNode = arena.nodes[nodeIds[j]].share()
+        if (nextNode.kind == NodeKind.AtRule &&
+            nextNode.name == node.name &&
+            nextNode.value == node.value &&
+            nextNode.children.len > 0u64) {
+          j = j + 1u64
+        } else {
+          break
+        }
+      }
+      if (j > i + 1u64) {
+        var combinedKids = Buf<U64>()
+        for (k in i until j) {
+          val kn = arena.nodes[nodeIds[k]].share()
+          for (ci in 0u64 until kn.children.len) {
+            combinedKids.push(kn.children[ci])
+          }
+        }
+        val mergedKids = mergeAdjacentAtRulesRec(arena, combinedKids, fuel - 1u64)
+        arena.setChildren(id, mergedKids)
+        out.push(id)
+      } else {
+        val mergedKids = mergeAdjacentAtRulesRec(arena, node.children, fuel - 1u64)
+        arena.setChildren(id, mergedKids)
+        out.push(id)
+      }
+      i = j
+    } else if (node.kind == NodeKind.AtRule &&
+               (node.name == "@layer" || node.name == "@scope") &&
+               node.children.len > 0u64) {
+      val mergedKids = mergeAdjacentAtRulesRec(arena, node.children, fuel - 1u64)
+      arena.setChildren(id, mergedKids)
+      out.push(id)
+      i = i + 1u64
+    } else {
+      out.push(id)
+      i = i + 1u64
+    }
+  }
+  out
+}
+
+fun mergeAdjacentAtRules(arena: &mut AstArena, nodeIds: &Buf<U64>): Buf<U64> =
+  mergeAdjacentAtRulesRec(arena, nodeIds, 64u64)
+
+// ---- Pass 5: Safe Value Minification (`minifyDeclValues`, ONLY when `minify == true`) ----
+
+private inline fun isCssIdentByte(c: U8): Bool =
+  isAsciiAlnum(c) || c == 95u8 || c == 45u8
+
+fun minifyDeclValueStr(valStr: &String): String {
+  if (!strContainsByte(valStr, 35u8) && !strContains(valStr, "0.")) {
+    return valStr.share()
+  }
+  val b = valStr.utf8
+  val n = b.len
+  var out = strBufCap(n)
+  var i = 0u64
+  while (i < n) decreases (n - i) {
+    val c = b[i]
+    if (c == 92u8) {
+      out.pushByte(c)
+      if (i + 1u64 < n) {
+        out.pushByte(b[i + 1u64])
+        i = i + 2u64
+      } else {
+        i = i + 1u64
+      }
+    } else if (c == 39u8 || c == 34u8) {
+      // Preserve strings verbatim
+      val q = c
+      out.pushByte(c)
+      i = i + 1u64
+      while (i < n) decreases (n - i) {
+        val qc = b[i]
+        out.pushByte(qc)
+        if (qc == 92u8 && i + 1u64 < n) {
+          out.pushByte(b[i + 1u64])
+          i = i + 2u64
+        } else if (qc == q) {
+          i = i + 1u64
+          break
+        } else {
+          i = i + 1u64
+        }
+      }
+    } else if ((c == 117u8 || c == 85u8) && i + 3u64 < n &&
+               (b[i + 1u64] == 114u8 || b[i + 1u64] == 82u8) &&
+               (b[i + 2u64] == 108u8 || b[i + 2u64] == 76u8) &&
+               b[i + 3u64] == 40u8 &&
+               (i == 0u64 || !isCssIdentByte(b[i - 1u64]))) {
+      // Preserve `url(...)` verbatim
+      val closeOpt = findMatchingParen(valStr, i + 3u64)
+      if (closeOpt != null) {
+        val closeIdx = closeOpt
+        out.pushBytesSlice(b, i, closeIdx + 1u64)
+        i = closeIdx + 1u64
+      } else {
+        out.pushBytesSlice(b, i, n)
+        i = n
+      }
+    } else if (c == 35u8) {
+      // Hex color shortening: `#rrggbb` -> `#rgb` and `#rrggbbaa` -> `#rgba`
+      var j = i + 1u64
+      while (j < n && isHexDigit(b[j])) decreases (n - j) {
+        j = j + 1u64
+      }
+      val hexLen = j - (i + 1u64)
+      val boundaryOk = j == n || !isCssIdentByte(b[j])
+      if (boundaryOk && hexLen == 6u64 &&
+          canShortenHex6(b[i + 1u64], b[i + 2u64], b[i + 3u64], b[i + 4u64], b[i + 5u64], b[i + 6u64])) {
+        out.pushByte(35u8)
+        out.pushByte(lowerByte(b[i + 1u64]))
+        out.pushByte(lowerByte(b[i + 3u64]))
+        out.pushByte(lowerByte(b[i + 5u64]))
+        i = j
+      } else if (boundaryOk && hexLen == 8u64 &&
+                 canShortenHex8(b[i + 1u64], b[i + 2u64], b[i + 3u64], b[i + 4u64],
+                                b[i + 5u64], b[i + 6u64], b[i + 7u64], b[i + 8u64])) {
+        out.pushByte(35u8)
+        out.pushByte(lowerByte(b[i + 1u64]))
+        out.pushByte(lowerByte(b[i + 3u64]))
+        out.pushByte(lowerByte(b[i + 5u64]))
+        out.pushByte(lowerByte(b[i + 7u64]))
+        i = j
+      } else {
+        out.pushBytesSlice(b, i, j)
+        i = j
+      }
+    } else if (c == 48u8 && i + 2u64 < n && b[i + 1u64] == 46u8 && isAsciiDigit(b[i + 2u64])) {
+      // Strip redundant leading `0` on decimals: `0.25rem` -> `.25rem`, `-0.25rem` -> `-.25rem`
+      val prev = if (i > 0u64) { b[i - 1u64] } else { 0u8 }
+      val prevPrev = if (i > 1u64) { b[i - 2u64] } else { 0u8 }
+      if (canStripLeadingZero(prev, prevPrev)) {
+        i = i + 1u64
+      } else {
+        out.pushByte(c)
+        i = i + 1u64
+      }
+    } else {
+      out.pushByte(c)
+      i = i + 1u64
+    }
+  }
+  out.intoString()
+}
+
+private fun minifyDeclValuesWalk(arena: &mut AstArena, nodeIds: &Buf<U64>, fuel: U64) decreases (fuel) {
+  if (fuel == 0u64) { return }
+  for (i in 0u64 until nodeIds.len) {
+    val id = nodeIds[i]
+    val node = arena.nodes[id].share()
+    if (node.kind == NodeKind.Declaration) {
+      if (!strStartsWith(node.name, "--")) {
+        val minified = minifyDeclValueStr(node.value)
+        if (minified != node.value) {
+          arena.setNodeValue(id, minified)
+        }
+      }
+    } else if (node.kind == NodeKind.Rule && node.children.len > 0u64) {
+      minifyDeclValuesWalk(arena, node.children, fuel - 1u64)
+    } else if (node.kind == NodeKind.AtRule && node.name != "@property" && node.children.len > 0u64) {
+      minifyDeclValuesWalk(arena, node.children, fuel - 1u64)
+    }
+  }
+}
+
+fun minifyDeclValues(arena: &mut AstArena, nodeIds: &Buf<U64>): Buf<U64> {
+  minifyDeclValuesWalk(arena, nodeIds, 64u64)
+  nodeIds.share()
+}
+
+// ---- Main Entrypoint ----
+
+fun optimizeForBrowsers(arena: &mut AstArena, nodeIds: &Buf<U64>, minify: Bool): Buf<U64> {
+  var cur = flattenCssNesting(arena, nodeIds)
+  cur = lowerMediaQueryRanges(arena, cur)
+  cur = addVendorPrefixes(arena, cur)
+  cur = mergeAdjacentAtRules(arena, cur)
+  if (minify) {
+    cur = minifyDeclValues(arena, cur)
+  }
+  cur
+}
+
+// Parse, optimize for browsers, and print a standalone CSS string.
+fun optimizeCssString(css: &String, minify: Bool): Result<String, String> {
+  var arena = astArena()
+  val root = parseCss(arena, css)?
+  val opt = optimizeForBrowsers(arena, root, minify)
+  if (minify) {
+    return Ok(printCssMinified(arena, opt))
+  }
+  Ok(printCss(arena, opt))
+}
