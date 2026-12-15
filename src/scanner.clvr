@@ -1,0 +1,248 @@
+package tailwindcss
+
+// Oxide-style high-speed content candidate extractor in pure CleverLang.
+// Scans HTML, JSX/TSX, Vue, Svelte, JS/TS, Rust, Go, PHP, Markdown, etc.
+// Extracts potential Tailwind CSS utility class candidates and `--*` CSS variable references.
+
+private inline fun isOuterDelim(c: U8): Bool =
+  c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 || c == 12u8 ||
+  c == 34u8 || c == 39u8 || c == 96u8 || // " ' `
+  c == 60u8 || c == 62u8 || // < >
+  c == 123u8 || c == 125u8 || // { }
+  c == 44u8 || c == 59u8 // , ;
+
+private inline fun isValidCandidateStart(c: U8): Bool =
+  isAsciiLower(c) || isAsciiDigit(c) || c == 45u8 || c == 33u8 || c == 64u8 || c == 91u8 || c == 42u8
+
+private inline fun isValidCandidateEnd(c: U8): Bool =
+  isAsciiAlnum(c) || c == 93u8 || c == 41u8 || c == 33u8 || c == 37u8 || c == 42u8 || c == 95u8
+
+// Trim unbalanced/trailing punctuation like trailing '.' or ':' or ')' that wrap class names in prose/code.
+private fun cleanExtractedToken(tok: &String): String {
+  val b = tok.utf8
+  var lo = 0u64
+  var hi = b.len
+  // Strip leading '(' if unmatched or leading '\' from escaped JS strings
+  while (lo < hi && (b[lo] == 40u8 || b[lo] == 92u8 || b[lo] == 46u8 || b[lo] == 58u8)) decreases (hi - lo) {
+    lo = lo + 1u64
+  }
+  while (hi > lo) decreases (hi - lo) {
+    val c = b[hi - 1u64]
+    if (c == 46u8 || c == 58u8 || c == 92u8 || c == 63u8 || c == 61u8) {
+      hi = hi - 1u64
+    } else if (c == 41u8) {
+      // Only strip trailing ')' if parens are unbalanced in [lo, hi)
+      var depth = 0i64
+      for (k in lo until hi) {
+        if (b[k] == 40u8) { depth = depth + 1i64 }
+        else if (b[k] == 41u8) { depth = depth - 1i64 }
+      }
+      if (depth < 0i64) { hi = hi - 1u64 } else { break }
+    } else {
+      break
+    }
+  }
+  strSlice(tok, lo, hi)
+}
+
+// Quick structural filter rejecting URLs (`http://`, `https://`), empty strings,
+// and unbalanced arbitrary brackets before invoking the full candidate parser.
+fun looksLikeCandidate(tok: &String): Bool {
+  val b = tok.utf8
+  val n = b.len
+  if (n == 0u64 || n > 512u64) { return false }
+  if (strStartsWith(tok, "--")) {
+    // CSS custom property token (tracked for variable usage)
+    return n >= 3u64
+  }
+  val first = b[0]
+  if (!isValidCandidateStart(first)) { return false }
+  val last = b[n - 1u64]
+  if (!isValidCandidateEnd(last)) { return false }
+  if (strContains(tok, "://")) { return false }
+  // Verify brackets/parens are balanced at top level
+  var stack = Bytes()
+  var i = 0u64
+  while (i < n) decreases (n - i) {
+    val c = b[i]
+    if (c == 92u8) {
+      i = if (i + 2u64 <= n) { i + 2u64 } else { n }
+    } else if (c == 39u8 || c == 34u8) {
+      val q = c
+      i = i + 1u64
+      var closed = false
+      while (i < n) decreases (n - i) {
+        if (b[i] == 92u8) { i = if (i + 2u64 <= n) { i + 2u64 } else { n } }
+        else if (b[i] == q) { closed = true; i = i + 1u64; break }
+        else { i = i + 1u64 }
+      }
+      if (!closed) { return false }
+    } else if (c == 91u8) {
+      stack.push(93u8)
+      i = i + 1u64
+    } else if (c == 40u8) {
+      stack.push(41u8)
+      i = i + 1u64
+    } else if (c == 93u8 || c == 41u8) {
+      if (stack.len == 0u64 || stack[stack.len - 1u64] != c) { return false }
+      val _p = stack.pop()
+      i = i + 1u64
+    } else {
+      i = i + 1u64
+    }
+  }
+  stack.len == 0u64
+}
+
+// Extract unique candidate tokens (and `--*` CSS custom property tokens) from arbitrary source text.
+fun scanCandidatesFromText(content: &String, seen: &mut StrIndex, out: &mut Buf<String>) {
+  val b = content.utf8
+  val n = b.len
+  var i = 0u64
+
+  while (i < n) decreases (n - i) {
+    // Skip outer delimiters (and also JS/HTML attribute separators)
+    while (i < n && isOuterDelim(b[i])) decreases (n - i) {
+      i = i + 1u64
+    }
+    if (i >= n) { break }
+
+    val start = i
+    var bracketStack = Bytes()
+    var hadEqOutside = false
+
+    while (i < n) decreases (n - i) {
+      val c = b[i]
+      if (bracketStack.len == 0u64) {
+        if (isOuterDelim(c)) {
+          break
+        }
+        // Handle `class="foo"` or `className={...}`: stop at '=' outside brackets
+        if (c == 61u8) {
+          hadEqOutside = true
+          i = i + 1u64
+          break
+        }
+        // Handle escaped quotes in JSON / JS strings like `\"flex\"`
+        if (c == 92u8 && i + 1u64 < n && (b[i + 1u64] == 34u8 || b[i + 1u64] == 39u8 || b[i + 1u64] == 110u8 || b[i + 1u64] == 116u8)) {
+          break
+        }
+        if (c == 91u8) {
+          // Do not enter bracket mode on array literals like `["flex", "p-4"]` or `[ "flex" ]`
+          val isArrayLit = i == start &&
+            (i + 1u64 >= n || b[i + 1u64] == 34u8 || b[i + 1u64] == 39u8 || isAsciiWs(b[i + 1u64]) || b[i + 1u64] == 93u8)
+          if (isArrayLit) {
+            i = i + 1u64
+            break
+          }
+          bracketStack.push(93u8)
+          i = i + 1u64
+        } else if (c == 40u8) {
+          // Only enter paren group for Tailwind CSS-variable shorthand: `root-(--var)` or `util/(--var)`
+          // Never swallow function/macro calls like `Some("...")`, `class!("...")`, `cn("...")`.
+          if (i > start && (b[i - 1u64] == 45u8 || b[i - 1u64] == 47u8)) {
+            bracketStack.push(41u8)
+            i = i + 1u64
+          } else {
+            break
+          }
+        } else if (c == 41u8) {
+          // Unmatched closing `)` -> stop token before it
+          break
+        } else {
+          i = i + 1u64
+        }
+      } else {
+        // Inside `[...]` or `(...)`
+        if (c == 92u8) {
+          i = if (i + 2u64 <= n) { i + 2u64 } else { n }
+        } else if (c == 39u8 || c == 34u8) {
+          val q = c
+          i = i + 1u64
+          while (i < n) decreases (n - i) {
+            if (b[i] == 92u8) {
+              i = if (i + 2u64 <= n) { i + 2u64 } else { n }
+            } else if (b[i] == q) {
+              i = i + 1u64
+              break
+            } else if (b[i] == 10u8 || b[i] == 13u8) {
+              break
+            } else {
+              i = i + 1u64
+            }
+          }
+        } else if (c == 91u8) {
+          bracketStack.push(93u8)
+          i = i + 1u64
+        } else if (c == 40u8) {
+          bracketStack.push(41u8)
+          i = i + 1u64
+        } else if (c == 93u8 || c == 41u8) {
+          if (bracketStack[bracketStack.len - 1u64] == c) {
+            val _p = bracketStack.pop()
+          }
+          i = i + 1u64
+        } else if (isAsciiWs(c)) {
+          // Unquoted whitespace is never valid inside Tailwind arbitrary brackets `[...]` or `(...)`
+          break
+        } else {
+          i = i + 1u64
+        }
+      }
+    }
+
+    val endPos = if (hadEqOutside && i > start) { i - 1u64 } else { i }
+    if (endPos > start) {
+      val rawTok = strSlice(content, start, endPos)
+      val tok = cleanExtractedToken(rawTok)
+      if (looksLikeCandidate(tok)) {
+        if (!mapU64Contains(seen, tok)) {
+          mapU64Set(seen, tok.share(), 1u64)
+          out.push(tok)
+        }
+      }
+      // Also extract any `--*` variables nested inside `var(--foo)` or `text-(--foo)`
+      if (strContains(rawTok, "--")) {
+        extractCustomPropsFromToken(rawTok, seen, out)
+      }
+    }
+
+    // Make sure we advance past breaking non-delim chars like `)` or `\"`
+    if (i == start && i < n) {
+      if (b[i] == 92u8 && i + 1u64 < n) {
+        i = i + 2u64
+      } else {
+        i = i + 1u64
+      }
+    }
+  }
+}
+
+private fun extractCustomPropsFromToken(tok: &String, seen: &mut StrIndex, out: &mut Buf<String>) {
+  val b = tok.utf8
+  val n = b.len
+  var i = 0u64
+  while (i + 2u64 < n) decreases (n - i) {
+    if (b[i] == 45u8 && b[i + 1u64] == 45u8 && (isAsciiAlnum(b[i + 2u64]) || b[i + 2u64] == 95u8)) {
+      val start = i
+      i = i + 2u64
+      while (i < n && (isAsciiAlnum(b[i]) || b[i] == 45u8 || b[i] == 95u8)) decreases (n - i) {
+        i = i + 1u64
+      }
+      val varName = strSlice(tok, start, i)
+      if (!mapU64Contains(seen, varName)) {
+        mapU64Set(seen, varName.share(), 1u64)
+        out.push(varName)
+      }
+    } else {
+      i = i + 1u64
+    }
+  }
+}
+
+fun extractCandidates(content: &String): Buf<String> {
+  var seen = strIndexNew()
+  var out = Buf<String>()
+  scanCandidatesFromText(content, seen, out)
+  out
+}

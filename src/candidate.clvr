@@ -1,0 +1,442 @@
+package tailwindcss
+
+// Tailwind CSS v4.1.18 Candidate & Variant data model and parser (`Vr`, `Nr`, `Er`, `It`).
+
+// ---- Compound capability flags ----
+
+const COMPOUND_NEVER: U32 = 0u32
+const COMPOUND_AT_RULES: U32 = 1u32
+const COMPOUND_STYLE_RULES: U32 = 2u32
+const COMPOUND_BOTH: U32 = 3u32
+
+const NO_NODE: U64 = 18446744073709551615u64
+
+// ---- Modifier & Value types ----
+
+@derive(Eq, Show)
+enum ModKind {
+  None,
+  Named,
+  Arbitrary,
+}
+
+data CandModifier(val kind: ModKind, val value: String)
+
+fun noMod(): CandModifier = CandModifier(ModKind.None, "")
+
+@derive(Eq, Show)
+enum CandValKind {
+  None,
+  Named,
+  Arbitrary,
+}
+
+data CandValue(
+  val kind: CandValKind,
+  val value: String,
+  val fraction: String,   // non-empty only when named value + named modifier form `a/b`
+  val dataType: String,   // optional arbitrary type hint like `length` in `text-[length:20px]`
+)
+
+fun noCandValue(): CandValue = CandValue(CandValKind.None, "", "", "")
+
+// ---- Variant AST (pool-allocated for arbitrary compound nesting) ----
+
+@derive(Eq, Show)
+enum VarKind {
+  Static,
+  Functional,
+  Compound,
+  Arbitrary,
+}
+
+data VariantNode(
+  val kind: VarKind,
+  val root: String,
+  val valKind: CandValKind,
+  val valStr: String,
+  val modifier: CandModifier,
+  val selector: String,
+  val relative: Bool,
+  val innerId: U64, // index into VariantPool.nodes for Compound variants (NO_NODE otherwise)
+)
+
+data VariantPool(val nodes: Buf<VariantNode>)
+
+fun variantPool(): VariantPool = VariantPool(Buf<VariantNode>())
+
+fun VariantPool.pushNode(&mut this, n: VariantNode): U64 {
+  val id = this.nodes.len
+  this.nodes.push(n)
+  id
+}
+
+// ---- Candidate AST ----
+
+@derive(Eq, Show)
+enum CandKind {
+  Static,
+  Functional,
+  Arbitrary,
+}
+
+data Candidate(
+  val kind: CandKind,
+  val root: String,
+  val property: String,       // Arbitrary property name
+  val arbValue: String,       // Arbitrary property value
+  val value: CandValue,       // Functional utility value
+  val modifier: CandModifier, // Functional or arbitrary modifier
+  val variants: Buf<U64>,     // Variant IDs in VariantPool (right-to-left / innermost-to-outermost!)
+  val important: Bool,
+  val raw: String,
+)
+
+// ---- Valid named value/modifier character set (`Dt = /^[a-zA-Z0-9_.%-]+$/`) ----
+
+fun isValidNamedPart(s: &String): Bool {
+  val b = s.utf8
+  if (b.len == 0u64) { return false }
+  for (i in 0u64 until b.len) {
+    val c = b[i]
+    if (!(isAsciiAlnum(c) || c == 95u8 || c == 46u8 || c == 37u8 || c == 45u8)) {
+      return false
+    }
+  }
+  true
+}
+
+// Parse `/modifier` (`It`): `[arbitrary]`, `(--css-var)`, or named `Dt`
+fun parseModifier(raw: &String): CandModifier? {
+  val n = raw.len
+  if (n == 0u64) { return null }
+  val first = strByte(raw, 0u64)
+  val last = strByte(raw, n - 1u64)
+  if (first == 91u8 && last == 93u8) { // [...]
+    val inner = decodeArbitraryValue(strSlice(raw, 1u64, n - 1u64))
+    if (!isValidArbitrary(inner) || strTrim(inner).len == 0u64) { return null }
+    return CandModifier(ModKind.Arbitrary, inner)
+  }
+  if (first == 40u8 && last == 41u8) { // (--var)
+    val inner = strSlice(raw, 1u64, n - 1u64)
+    if (!strStartsWith(inner, "--") || !isValidArbitrary(inner)) { return null }
+    return CandModifier(ModKind.Arbitrary, decodeArbitraryValue("var(${inner})"))
+  }
+  if (isValidNamedPart(raw)) {
+    return CandModifier(ModKind.Named, raw.share())
+  }
+  null
+}
+
+// ---- Root/value split helper (`Er`) ----
+
+data RootSplit(val root: String, val hasRest: Bool, val rest: String)
+
+fun findRootSplits(input: &String, isKnown: (&String) -> Bool): Buf<RootSplit> {
+  var out = Buf<RootSplit>()
+  if (isKnown(input)) {
+    out.push(RootSplit(input.share(), false, ""))
+  }
+  var idxOpt = strRfindByte(input, 45u8, input.len)
+  var guard = input.len + 1u64
+  while (idxOpt != null && guard > 0u64) decreases (guard) {
+    guard = guard - 1u64
+    val idx = idxOpt ?: 0u64
+    if (idx == 0u64) { break }
+    val base = strSlice(input, 0u64, idx)
+    if (isKnown(base)) {
+      val rest = strSlice(input, idx + 1u64, input.len)
+      if (rest.len == 0u64 || (base == "@" && strByte(input, idx) == 45u8)) {
+        break
+      }
+      out.push(RootSplit(base, true, rest))
+    }
+    idxOpt = strRfindByte(input, 45u8, idx)
+  }
+  // Container query shorthand `@sm`, `@[400px]`
+  if (input.len > 1u64 && strByte(input, 0u64) == 64u8) {
+    val atStr = "@"
+    if (isKnown(atStr)) {
+      out.push(RootSplit("@", true, strSlice(input, 1u64, input.len)))
+    }
+  }
+  out
+}
+
+// ---- Variant parser (`Nr`) ----
+
+fun parseVariantNode(
+  raw: &String,
+  pool: &mut VariantPool,
+  vreg: &VariantRegistry,
+  fuel: U64,
+): U64? decreases (fuel) {
+  if (fuel == 0u64 || raw.len == 0u64) { return null }
+  val n = raw.len
+  val first = strByte(raw, 0u64)
+  val last = strByte(raw, n - 1u64)
+
+  // Arbitrary variant: `[selector]` or `[@media ...]`
+  if (first == 91u8 && last == 93u8) {
+    if (n >= 2u64 && strByte(raw, 1u64) == 64u8 && strContainsByte(raw, 38u8)) {
+      return null
+    }
+    var sel = decodeArbitraryValue(strSlice(raw, 1u64, n - 1u64))
+    if (!isValidArbitrary(sel) || strTrim(sel).len == 0u64) { return null }
+    val s0 = strByte(sel, 0u64)
+    val rel = s0 == 62u8 || s0 == 43u8 || s0 == 126u8 // '>' '+' '~'
+    if (!rel && s0 != 64u8 && !strContainsByte(sel, 38u8)) {
+      sel = "&:is(${sel})"
+    }
+    return pool.pushNode(VariantNode(
+      VarKind.Arbitrary, "", CandValKind.None, "", noMod(), sel, rel, NO_NODE
+    ))
+  }
+
+  val slashParts = segment(raw, 47u8) // '/'
+  if (slashParts.len > 2u64) { return null }
+  val basePart = slashParts[0].share()
+  val hasModStr = slashParts.len == 2u64
+  val modStr = if (hasModStr) { slashParts[1].share() } else { "" }
+
+  val splits = findRootSplits(basePart) { k -> vreg.has(k) }
+  for (si in 0u64 until splits.len) {
+    val sp = splits[si].share()
+    val vdef = vreg.getDef(sp.root) ?: return null
+    when (vdef.kind) {
+      VarKind.Static -> {
+        if (sp.hasRest || hasModStr) { return null }
+        return pool.pushNode(VariantNode(
+          VarKind.Static, sp.root.share(), CandValKind.None, "", noMod(), "", false, NO_NODE
+        ))
+      }
+      VarKind.Functional -> {
+        val parsedMod = if (hasModStr) {
+          val m = parseModifier(modStr) ?: return null
+          m
+        } else { noMod() }
+        if (!sp.hasRest) {
+          return pool.pushNode(VariantNode(
+            VarKind.Functional, sp.root.share(), CandValKind.None, "", parsedMod, "", false, NO_NODE
+          ))
+        }
+        val p = sp.rest.share()
+        val plen = p.len
+        val pFirst = strByte(p, 0u64)
+        val pLast = strByte(p, plen - 1u64)
+        if (pLast == 93u8) { // [...]
+          if (pFirst == 91u8) {
+            val inner = decodeArbitraryValue(strSlice(p, 1u64, plen - 1u64))
+            if (!isValidArbitrary(inner) || strTrim(inner).len == 0u64) { return null }
+            return pool.pushNode(VariantNode(
+              VarKind.Functional, sp.root.share(), CandValKind.Arbitrary, inner, parsedMod, "", false, NO_NODE
+            ))
+          }
+        } else if (pLast == 41u8) { // (--var)
+          if (pFirst == 40u8) {
+            val inner = decodeArbitraryValue(strSlice(p, 1u64, plen - 1u64))
+            if (!isValidArbitrary(inner) || strTrim(inner).len == 0u64 || !strStartsWith(inner, "--")) {
+              return null
+            }
+            return pool.pushNode(VariantNode(
+              VarKind.Functional, sp.root.share(), CandValKind.Arbitrary, "var(${inner})", parsedMod, "", false, NO_NODE
+            ))
+          }
+        } else if (isValidNamedPart(p)) {
+          return pool.pushNode(VariantNode(
+            VarKind.Functional, sp.root.share(), CandValKind.Named, p, parsedMod, "", false, NO_NODE
+          ))
+        }
+      }
+      VarKind.Compound -> {
+        if (!sp.hasRest) { return null }
+        var innerRaw = sp.rest.share()
+        var outerModStr = modStr.share()
+        var hasOuterMod = hasModStr
+        // For `not-*`, `has-*`, `in-*`, a `/modifier` belongs to the inner variant (e.g. `not-group-hover/card`)
+        if (hasOuterMod && (sp.root == "not" || sp.root == "has" || sp.root == "in")) {
+          innerRaw = "${innerRaw}/${outerModStr}"
+          outerModStr = ""
+          hasOuterMod = false
+        }
+        val innerId = parseVariantNode(innerRaw, pool, vreg, fuel - 1u64) ?: return null
+        if (!vreg.compoundsWith(sp.root, pool, innerId)) { return null }
+        val parsedMod = if (hasOuterMod) {
+          val m = parseModifier(outerModStr) ?: return null
+          m
+        } else { noMod() }
+        return pool.pushNode(VariantNode(
+          VarKind.Compound, sp.root.share(), CandValKind.None, "", parsedMod, "", false, innerId
+        ))
+      }
+      VarKind.Arbitrary -> {}
+    }
+  }
+  null
+}
+
+// ---- Candidate parser (`Vr`) ----
+
+// Parses a raw class string into zero or more Candidate interpretations (in Tailwind v4,
+// a single raw token like `flex` or `border` can match both a static utility and a functional root).
+fun parseCandidates(
+  raw: &String,
+  prefix: &String,
+  pool: &mut VariantPool,
+  vreg: &VariantRegistry,
+  isStaticUtil: (&String) -> Bool,
+  isFuncUtil: (&String) -> Bool,
+): Buf<Candidate> {
+  var results = Buf<Candidate>()
+  if (raw.len == 0u64) { return results }
+
+  val segs = segment(raw, 58u8) // ':'
+  if (segs.len == 0u64) { return results }
+
+  var startIdx = 0u64
+  if (prefix.len > 0u64) {
+    if (segs.len == 1u64 || segs[0] != prefix) { return results }
+    startIdx = 1u64
+  }
+
+  val baseIdx = segs.len - 1u64
+  var variants = Buf<U64>()
+  // Parse variants right-to-left (innermost first)
+  var vi = baseIdx
+  while (vi > startIdx) decreases (vi - startIdx) {
+    vi = vi - 1u64
+    val vid = parseVariantNode(segs[vi], pool, vreg, 16u64) ?: return results
+    variants.push(vid)
+  }
+
+  var base = segs[baseIdx].share()
+  if (base.len == 0u64) { return results }
+
+  var important = false
+  if (strByte(base, base.len - 1u64) == 33u8) { // trailing '!'
+    important = true
+    base = strSlice(base, 0u64, base.len - 1u64)
+  } else if (strByte(base, 0u64) == 33u8) { // legacy leading '!'
+    important = true
+    base = strSlice(base, 1u64, base.len)
+  }
+  if (base.len == 0u64) { return results }
+
+  // 1. Check exact static utility match
+  if (isStaticUtil(base) && !strContainsByte(base, 91u8)) {
+    results.push(Candidate(
+      CandKind.Static, base.share(), "", "", noCandValue(), noMod(),
+      variants.share(), important, raw.share()
+    ))
+  }
+
+  // 2. Split optional `/modifier`
+  val slashParts = segment(base, 47u8) // '/'
+  if (slashParts.len > 2u64) { return results }
+  val lhs = slashParts[0].share()
+  val hasMod = slashParts.len == 2u64
+  val rawMod = if (hasMod) { slashParts[1].share() } else { "" }
+  val parsedMod = if (hasMod) {
+    val m = parseModifier(rawMod) ?: return results
+    m
+  } else { noMod() }
+
+  if (lhs.len == 0u64) { return results }
+
+  // 3. Check arbitrary property: `[prop:value]`
+  if (strByte(lhs, 0u64) == 91u8) {
+    if (strByte(lhs, lhs.len - 1u64) != 93u8 || lhs.len < 4u64) { return results }
+    val c1 = strByte(lhs, 1u64)
+    if (c1 != 45u8 && !isAsciiLower(c1)) { return results }
+    val inner = strSlice(lhs, 1u64, lhs.len - 1u64)
+    val colon = strFindByte(inner, 58u8, 0u64) ?: return results
+    if (colon == 0u64 || colon + 1u64 >= inner.len) { return results }
+    val prop = strSlice(inner, 0u64, colon)
+    val valStr = decodeArbitraryValue(strSlice(inner, colon + 1u64, inner.len))
+    if (!isValidArbitrary(valStr)) { return results }
+    results.push(Candidate(
+      CandKind.Arbitrary, "", prop, valStr, noCandValue(), parsedMod,
+      variants.share(), important, raw.share()
+    ))
+    return results
+  }
+
+  // 4. Functional utility roots
+  var splits = Buf<RootSplit>()
+  val lastByte = strByte(lhs, lhs.len - 1u64)
+  if (lastByte == 93u8) { // `root-[...]`
+    val dashBr = strFind(lhs, "-[", 0u64) ?: return results
+    val root = strSlice(lhs, 0u64, dashBr)
+    if (!isFuncUtil(root)) { return results }
+    val valPart = strSlice(lhs, dashBr + 1u64, lhs.len)
+    splits.push(RootSplit(root, true, valPart))
+  } else if (lastByte == 41u8) { // `root-(--var)` or `root-(type:--var)`
+    val dashPar = strFind(lhs, "-(", 0u64) ?: return results
+    val root = strSlice(lhs, 0u64, dashPar)
+    if (!isFuncUtil(root)) { return results }
+    val innerPar = strSlice(lhs, dashPar + 2u64, lhs.len - 1u64)
+    val colonSegs = segment(innerPar, 58u8)
+    var dt = ""
+    var varName = innerPar.share()
+    if (colonSegs.len == 2u64) {
+      dt = colonSegs[0].share()
+      varName = colonSegs[1].share()
+    }
+    if (!strStartsWith(varName, "--") || !isValidArbitrary(varName)) { return results }
+    val wrapped = if (dt.len == 0u64) { "[var(${varName})]" } else { "[${dt}:var(${varName})]" }
+    splits.push(RootSplit(root, true, wrapped))
+  } else {
+    splits = findRootSplits(lhs) { k -> isFuncUtil(k) }
+  }
+
+  for (si in 0u64 until splits.len) {
+    val sp = splits[si].share()
+    if (!sp.hasRest) {
+      results.push(Candidate(
+        CandKind.Functional, sp.root.share(), "", "", noCandValue(), parsedMod.share(),
+        variants.share(), important, raw.share()
+      ))
+    } else {
+      val rest = sp.rest.share()
+      val brIdx = strFindByte(rest, 91u8, 0u64)
+      if (brIdx != null) {
+        val bi = brIdx
+        if (strByte(rest, rest.len - 1u64) != 93u8) { return results }
+        var arbVal = decodeArbitraryValue(strSlice(rest, bi + 1u64, rest.len - 1u64))
+        if (isValidArbitrary(arbVal)) {
+          // Check optional `type:value` data-type prefix (lowercase letters and `-` only)
+          var dt = ""
+          var dtEmptyErr = false
+          val ab = arbVal.utf8
+          for (k in 0u64 until ab.len) {
+            val ch = ab[k]
+            if (ch == 58u8) {
+              if (k == 0u64) { dtEmptyErr = true }
+              else {
+                dt = strSlice(arbVal, 0u64, k)
+                arbVal = strSlice(arbVal, k + 1u64, ab.len)
+              }
+              break
+            }
+            if (!(ch == 45u8 || isAsciiLower(ch))) { break }
+          }
+          if (!dtEmptyErr && strTrim(arbVal).len > 0u64) {
+            results.push(Candidate(
+              CandKind.Functional, sp.root.share(), "", "",
+              CandValue(CandValKind.Arbitrary, arbVal, "", dt),
+              parsedMod.share(), variants.share(), important, raw.share()
+            ))
+          }
+        }
+      } else if (isValidNamedPart(rest)) {
+        val frac = if (hasMod && parsedMod.kind == ModKind.Named) { "${rest}/${rawMod}" } else { "" }
+        results.push(Candidate(
+          CandKind.Functional, sp.root.share(), "", "",
+          CandValue(CandValKind.Named, rest, frac, ""),
+          parsedMod.share(), variants.share(), important, raw.share()
+        ))
+      }
+    }
+  }
+  results
+}

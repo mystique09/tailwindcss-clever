@@ -1,0 +1,858 @@
+package tailwindcss
+
+// Complete Tailwind CSS v4.1.18 Variant Registry, exact ordering, compound variant
+// rewriting (`not-*`, `group-*`, `peer-*`, `in-*`, `has-*`), responsive breakpoints,
+// container queries (`@*`, `@min-*`, `@max-*`), and `@custom-variant` support.
+
+// Variant implementation kind tags
+const VIMPL_BUILTIN: U32 = 0u32
+const VIMPL_CUSTOM_SELS: U32 = 1u32
+const VIMPL_CUSTOM_AST: U32 = 2u32
+const VIMPL_BREAKPOINT: U32 = 3u32
+
+// Compare group tags (for group-internal sorting of breakpoints and container queries)
+const VGRP_NONE: U32 = 0u32
+const VGRP_BP_MAX: U32 = 1u32      // `max-*` (desc)
+const VGRP_BP_MIN: U32 = 2u32      // `sm..2xl` + `min-*` (asc)
+const VGRP_CQ_MAX: U32 = 3u32      // `@max-*` (desc)
+const VGRP_CQ_MIN: U32 = 4u32      // `@*` + `@min-*` (asc)
+
+data VariantDef(
+  val name: String,
+  val kind: VarKind,
+  val order: U64,
+  val groupTag: U32,
+  val compounds: U32,
+  val compoundsWith: U32,
+  val implKind: U32,
+  val customSelectors: Buf<String>, // for @custom-variant shorthand (sel1, sel2)
+  val customAstNodes: Buf<U64>,     // for @custom-variant block { ... @slot; ... }
+  val bpValue: String,              // for named breakpoint static variants
+)
+
+const VREG_NEXT_ORDER: U64 = 0u64
+const VREG_BP_MAX_ORDER: U64 = 1u64
+const VREG_BP_MIN_ORDER: U64 = 2u64
+const VREG_CQ_MAX_ORDER: U64 = 3u64
+const VREG_CQ_MIN_ORDER: U64 = 4u64
+
+data VariantRegistry(
+  val defs: Buf<VariantDef>,
+  val index: StrIndex,
+  val meta: Buf<U64>,
+)
+
+fun emptyVariantRegistry(): VariantRegistry {
+  var meta = Buf<U64>()
+  meta.push(1u64)
+  meta.push(0u64)
+  meta.push(0u64)
+  meta.push(0u64)
+  meta.push(0u64)
+  VariantRegistry(Buf<VariantDef>(), strIndexNew(), meta)
+}
+
+fun VariantRegistry.has(&this, name: &String): Bool = mapU64Contains(this.index, name)
+
+fun VariantRegistry.getDef(&this, name: &String): VariantDef? {
+  val idx = mapU64Get(this.index, name) ?: return null
+  this.defs[idx].share()
+}
+
+fun VariantRegistry.register(&mut this, def: VariantDef) {
+  val existing = mapU64Get(this.index, def.name)
+  if (existing != null) {
+    val idx = existing
+    this.defs[idx] = def
+  } else {
+    val idx = this.defs.len
+    val nameCopy = def.name.share()
+    this.defs.push(def)
+    mapU64Set(this.index, nameCopy, idx)
+  }
+}
+
+fun VariantRegistry.addStatic(&mut this, name: String, compounds: U32) {
+  val ord = this.meta[VREG_NEXT_ORDER]
+  this.meta[VREG_NEXT_ORDER] = ord + 1u64
+  this.register(VariantDef(
+    name, VarKind.Static, ord, VGRP_NONE, compounds, COMPOUND_NEVER,
+    VIMPL_BUILTIN, Buf<String>(), Buf<U64>(), ""
+  ))
+}
+
+fun VariantRegistry.addFunctional(&mut this, name: String, compounds: U32, grp: U32, fixedOrd: U64) {
+  val ord = if (fixedOrd > 0u64) { fixedOrd } else {
+    val o = this.meta[VREG_NEXT_ORDER]
+    this.meta[VREG_NEXT_ORDER] = o + 1u64
+    o
+  }
+  this.register(VariantDef(
+    name, VarKind.Functional, ord, grp, compounds, COMPOUND_NEVER,
+    VIMPL_BUILTIN, Buf<String>(), Buf<U64>(), ""
+  ))
+}
+
+fun VariantRegistry.addCompound(&mut this, name: String, compoundsWith: U32, compounds: U32) {
+  val ord = this.meta[VREG_NEXT_ORDER]
+  this.meta[VREG_NEXT_ORDER] = ord + 1u64
+  this.register(VariantDef(
+    name, VarKind.Compound, ord, VGRP_NONE, compounds, compoundsWith,
+    VIMPL_BUILTIN, Buf<String>(), Buf<U64>(), ""
+  ))
+}
+
+// Register a `@custom-variant name (sel1, sel2);` shorthand
+fun VariantRegistry.registerCustomSelectors(&mut this, name: String, sels: Buf<String>) {
+  var comp = COMPOUND_STYLE_RULES
+  for (i in 0u64 until sels.len) {
+    val s = sels[i].share()
+    if (strStartsWith(s, "@")) {
+      comp = COMPOUND_AT_RULES
+    } else if (strContains(s, "::")) {
+      comp = COMPOUND_NEVER
+    }
+  }
+  val existing = mapU64Get(this.index, name)
+  val ord = if (existing != null) {
+    this.defs[existing].order
+  } else {
+    val o = this.meta[VREG_NEXT_ORDER]
+    this.meta[VREG_NEXT_ORDER] = o + 1u64
+    o
+  }
+  this.register(VariantDef(
+    name, VarKind.Static, ord, VGRP_NONE, comp, COMPOUND_NEVER,
+    VIMPL_CUSTOM_SELS, sels, Buf<U64>(), ""
+  ))
+}
+
+// Register a `@custom-variant name { ... @slot; ... }` AST block
+fun VariantRegistry.registerCustomAst(&mut this, name: String, astNodes: Buf<U64>, arena: &AstArena) {
+  var comp = COMPOUND_STYLE_RULES
+  if (astNodes.len == 1u64) {
+    val n0 = arena.nodes[astNodes[0]].share()
+    if (n0.kind == NodeKind.AtRule) {
+      comp = COMPOUND_AT_RULES
+    } else if (n0.kind == NodeKind.Rule && strContains(n0.name, "::")) {
+      comp = COMPOUND_NEVER
+    }
+  } else {
+    comp = COMPOUND_NEVER
+  }
+  val existing = mapU64Get(this.index, name)
+  val ord = if (existing != null) {
+    this.defs[existing].order
+  } else {
+    val o = this.meta[VREG_NEXT_ORDER]
+    this.meta[VREG_NEXT_ORDER] = o + 1u64
+    o
+  }
+  this.register(VariantDef(
+    name, VarKind.Static, ord, VGRP_NONE, comp, COMPOUND_NEVER,
+    VIMPL_CUSTOM_AST, Buf<String>(), astNodes, ""
+  ))
+}
+
+// Compute what compound capability a parsed VariantNode offers to an enclosing compound variant
+fun VariantRegistry.variantCompounds(&this, pool: &VariantPool, vid: U64): U32 {
+  val vn = pool.nodes[vid].share()
+  when (vn.kind) {
+    VarKind.Arbitrary -> {
+      if (strStartsWith(vn.selector, "@")) {
+        if (strStartsWith(vn.selector, "@media") || strStartsWith(vn.selector, "@supports") ||
+            strStartsWith(vn.selector, "@container")) {
+          return COMPOUND_AT_RULES
+        }
+        return COMPOUND_NEVER
+      }
+      if (strContains(vn.selector, "::")) { return COMPOUND_NEVER }
+      COMPOUND_STYLE_RULES
+    }
+    VarKind.Static -> {
+      val def = this.getDef(vn.root) ?: return COMPOUND_NEVER
+      def.compounds
+    }
+    VarKind.Functional -> {
+      val def = this.getDef(vn.root) ?: return COMPOUND_NEVER
+      def.compounds
+    }
+    VarKind.Compound -> {
+      val def = this.getDef(vn.root) ?: return COMPOUND_NEVER
+      def.compounds
+    }
+  }
+}
+
+fun VariantRegistry.compoundsWith(&this, parentName: &String, pool: &VariantPool, childId: U64): Bool {
+  val pdef = this.getDef(parentName) ?: return false
+  if (pdef.compoundsWith == COMPOUND_NEVER) { return false }
+  val vn = pool.nodes[childId].share()
+  if (vn.kind == VarKind.Arbitrary && vn.relative) {
+    // Only `has-[>...]` / `in-[>...]` allow relative selectors? In Tailwind v4 `group`, `peer`, `not` reject relative
+    if (parentName == "not" || parentName == "group" || parentName == "peer") {
+      return false
+    }
+    return true
+  }
+  val childComp = this.variantCompounds(pool, childId)
+  (pdef.compoundsWith & childComp) != 0u32
+}
+
+// Create the complete Tailwind CSS v4.1.18 variant registry in exact canonical order!
+fun createDefaultVariants(theme: &Theme): VariantRegistry {
+  var reg = emptyVariantRegistry()
+
+  // 1-2. Wildcard children / descendants
+  reg.addStatic("*", COMPOUND_NEVER)
+  reg.addStatic("**", COMPOUND_NEVER)
+
+  // 3-5. Outer compound variants
+  reg.addCompound("not", COMPOUND_BOTH, COMPOUND_STYLE_RULES)
+  reg.addCompound("group", COMPOUND_STYLE_RULES, COMPOUND_STYLE_RULES)
+  reg.addCompound("peer", COMPOUND_STYLE_RULES, COMPOUND_STYLE_RULES)
+
+  // 6-15. Pseudo-elements
+  reg.addStatic("first-letter", COMPOUND_NEVER)
+  reg.addStatic("first-line", COMPOUND_NEVER)
+  reg.addStatic("marker", COMPOUND_NEVER)
+  reg.addStatic("selection", COMPOUND_NEVER)
+  reg.addStatic("file", COMPOUND_NEVER)
+  reg.addStatic("placeholder", COMPOUND_NEVER)
+  reg.addStatic("backdrop", COMPOUND_NEVER)
+  reg.addStatic("details-content", COMPOUND_NEVER)
+  reg.addStatic("before", COMPOUND_NEVER)
+  reg.addStatic("after", COMPOUND_NEVER)
+
+  // 16-23. Structural pseudo-classes
+  reg.addStatic("first", COMPOUND_STYLE_RULES)
+  reg.addStatic("last", COMPOUND_STYLE_RULES)
+  reg.addStatic("only", COMPOUND_STYLE_RULES)
+  reg.addStatic("odd", COMPOUND_STYLE_RULES)
+  reg.addStatic("even", COMPOUND_STYLE_RULES)
+  reg.addStatic("first-of-type", COMPOUND_STYLE_RULES)
+  reg.addStatic("last-of-type", COMPOUND_STYLE_RULES)
+  reg.addStatic("only-of-type", COMPOUND_STYLE_RULES)
+
+  // 24-49. State, form & interaction pseudo-classes
+  reg.addStatic("visited", COMPOUND_STYLE_RULES)
+  reg.addStatic("target", COMPOUND_STYLE_RULES)
+  reg.addStatic("open", COMPOUND_STYLE_RULES)
+  reg.addStatic("default", COMPOUND_STYLE_RULES)
+  reg.addStatic("checked", COMPOUND_STYLE_RULES)
+  reg.addStatic("indeterminate", COMPOUND_STYLE_RULES)
+  reg.addStatic("placeholder-shown", COMPOUND_STYLE_RULES)
+  reg.addStatic("autofill", COMPOUND_STYLE_RULES)
+  reg.addStatic("optional", COMPOUND_STYLE_RULES)
+  reg.addStatic("required", COMPOUND_STYLE_RULES)
+  reg.addStatic("valid", COMPOUND_STYLE_RULES)
+  reg.addStatic("invalid", COMPOUND_STYLE_RULES)
+  reg.addStatic("user-valid", COMPOUND_STYLE_RULES)
+  reg.addStatic("user-invalid", COMPOUND_STYLE_RULES)
+  reg.addStatic("in-range", COMPOUND_STYLE_RULES)
+  reg.addStatic("out-of-range", COMPOUND_STYLE_RULES)
+  reg.addStatic("read-only", COMPOUND_STYLE_RULES)
+  reg.addStatic("empty", COMPOUND_STYLE_RULES)
+  reg.addStatic("focus-within", COMPOUND_STYLE_RULES)
+  reg.addStatic("hover", COMPOUND_STYLE_RULES)
+  reg.addStatic("focus", COMPOUND_STYLE_RULES)
+  reg.addStatic("focus-visible", COMPOUND_STYLE_RULES)
+  reg.addStatic("active", COMPOUND_STYLE_RULES)
+  reg.addStatic("enabled", COMPOUND_STYLE_RULES)
+  reg.addStatic("disabled", COMPOUND_STYLE_RULES)
+  reg.addStatic("inert", COMPOUND_STYLE_RULES)
+
+  // 50-51. `in-*` and `has-*`
+  reg.addCompound("in", COMPOUND_STYLE_RULES, COMPOUND_STYLE_RULES)
+  reg.addCompound("has", COMPOUND_STYLE_RULES, COMPOUND_STYLE_RULES)
+
+  // 52-58. Functional attribute / nth / supports variants
+  reg.addFunctional("aria", COMPOUND_STYLE_RULES, VGRP_NONE, 0u64)
+  reg.addFunctional("data", COMPOUND_STYLE_RULES, VGRP_NONE, 0u64)
+  reg.addFunctional("nth", COMPOUND_STYLE_RULES, VGRP_NONE, 0u64)
+  reg.addFunctional("nth-last", COMPOUND_STYLE_RULES, VGRP_NONE, 0u64)
+  reg.addFunctional("nth-of-type", COMPOUND_STYLE_RULES, VGRP_NONE, 0u64)
+  reg.addFunctional("nth-last-of-type", COMPOUND_STYLE_RULES, VGRP_NONE, 0u64)
+  reg.addFunctional("supports", COMPOUND_AT_RULES, VGRP_NONE, 0u64)
+
+  // 59-62. User preference media queries
+  reg.addStatic("motion-safe", COMPOUND_AT_RULES)
+  reg.addStatic("motion-reduce", COMPOUND_AT_RULES)
+  reg.addStatic("contrast-more", COMPOUND_AT_RULES)
+  reg.addStatic("contrast-less", COMPOUND_AT_RULES)
+
+  // 63. `max-*` breakpoint group (desc)
+  val bpMaxOrd = reg.meta[VREG_NEXT_ORDER]
+  reg.meta[VREG_NEXT_ORDER] = bpMaxOrd + 1u64
+  reg.meta[VREG_BP_MAX_ORDER] = bpMaxOrd
+  reg.addFunctional("max", COMPOUND_AT_RULES, VGRP_BP_MAX, bpMaxOrd)
+
+  // 64. Named breakpoints (`sm`, `md`, `lg`, `xl`, `2xl`, custom) + `min-*` (asc)
+  val bpMinOrd = reg.meta[VREG_NEXT_ORDER]
+  reg.meta[VREG_NEXT_ORDER] = bpMinOrd + 1u64
+  reg.meta[VREG_BP_MIN_ORDER] = bpMinOrd
+  val bps = theme.namespaceEntries("--breakpoint")
+  for (i in 0u64 until bps.len) {
+    val bp = bps[i].share()
+    if (bp.key.len > 0u64) {
+      reg.register(VariantDef(
+        bp.key.share(), VarKind.Static, bpMinOrd, VGRP_BP_MIN, COMPOUND_AT_RULES,
+        COMPOUND_NEVER, VIMPL_BREAKPOINT, Buf<String>(), Buf<U64>(), bp.value.share()
+      ))
+    }
+  }
+  reg.addFunctional("min", COMPOUND_AT_RULES, VGRP_BP_MIN, bpMinOrd)
+
+  // 65. `@max-*` container query group (desc)
+  val cqMaxOrd = reg.meta[VREG_NEXT_ORDER]
+  reg.meta[VREG_NEXT_ORDER] = cqMaxOrd + 1u64
+  reg.meta[VREG_CQ_MAX_ORDER] = cqMaxOrd
+  reg.addFunctional("@max", COMPOUND_AT_RULES, VGRP_CQ_MAX, cqMaxOrd)
+
+  // 66. `@*` and `@min-*` container query group (asc)
+  val cqMinOrd = reg.meta[VREG_NEXT_ORDER]
+  reg.meta[VREG_NEXT_ORDER] = cqMinOrd + 1u64
+  reg.meta[VREG_CQ_MIN_ORDER] = cqMinOrd
+  reg.addFunctional("@", COMPOUND_AT_RULES, VGRP_CQ_MIN, cqMinOrd)
+  reg.addFunctional("@min", COMPOUND_AT_RULES, VGRP_CQ_MIN, cqMinOrd)
+
+  // 67-82. Remaining media & direction variants
+  reg.addStatic("portrait", COMPOUND_AT_RULES)
+  reg.addStatic("landscape", COMPOUND_AT_RULES)
+  reg.addStatic("ltr", COMPOUND_STYLE_RULES)
+  reg.addStatic("rtl", COMPOUND_STYLE_RULES)
+  reg.addStatic("dark", COMPOUND_AT_RULES)
+  reg.addStatic("starting", COMPOUND_NEVER)
+  reg.addStatic("print", COMPOUND_AT_RULES)
+  reg.addStatic("forced-colors", COMPOUND_AT_RULES)
+  reg.addStatic("inverted-colors", COMPOUND_AT_RULES)
+  reg.addStatic("pointer-none", COMPOUND_AT_RULES)
+  reg.addStatic("pointer-coarse", COMPOUND_AT_RULES)
+  reg.addStatic("pointer-fine", COMPOUND_AT_RULES)
+  reg.addStatic("any-pointer-none", COMPOUND_AT_RULES)
+  reg.addStatic("any-pointer-coarse", COMPOUND_AT_RULES)
+  reg.addStatic("any-pointer-fine", COMPOUND_AT_RULES)
+  reg.addStatic("noscript", COMPOUND_AT_RULES)
+
+  reg
+}
+
+// ---- Variant Resolution Helpers ----
+
+private fun resolveBreakpointWidth(vn: &VariantNode, theme: &Theme, def: &VariantDef): String? {
+  if (def.implKind == VIMPL_BREAKPOINT) {
+    return def.bpValue.share()
+  }
+  if (vn.valKind == CandValKind.Arbitrary) {
+    if (strStartsWith(vn.valStr, "var(")) { return null }
+    return vn.valStr.share()
+  }
+  if (vn.valKind == CandValKind.Named) {
+    return theme.resolveValueOne(vn.valStr.share(), "--breakpoint")
+  }
+  null
+}
+
+private fun resolveContainerWidth(vn: &VariantNode, theme: &Theme): String? {
+  if (vn.valKind == CandValKind.Arbitrary) {
+    if (strStartsWith(vn.valStr, "var(")) { return null }
+    return vn.valStr.share()
+  }
+  if (vn.valKind == CandValKind.Named) {
+    return theme.resolveValueOne(vn.valStr.share(), "--container")
+  }
+  null
+}
+
+// Auto-quote attribute value for `aria-[foo=bar]` / `data-[state=open]` preserving `i`/`s` flags
+fun formatAttrCondition(raw: &String): String {
+  val eq = strFindByte(raw, 61u8, 0u64) ?: return raw.share()
+  val lhs = strSlice(raw, 0u64, eq + 1u64)
+  val rhsRaw = strTrim(strSlice(raw, eq + 1u64, raw.len))
+  if (rhsRaw.len == 0u64) { return raw.share() }
+  val first = strByte(rhsRaw, 0u64)
+  if (first == 34u8 || first == 39u8) { return raw.share() }
+  // Check trailing case-sensitivity flag ` i` or ` s`
+  var valPart = rhsRaw.share()
+  var flagPart = ""
+  if (rhsRaw.len >= 3u64 && strByte(rhsRaw, rhsRaw.len - 2u64) == 32u8) {
+    val last = strByte(rhsRaw, rhsRaw.len - 1u64)
+    if (last == 105u8 || last == 115u8 || last == 73u8 || last == 83u8) {
+      valPart = strTrim(strSlice(rhsRaw, 0u64, rhsRaw.len - 2u64))
+      val flagChar = strSlice(rhsRaw, rhsRaw.len - 1u64, rhsRaw.len)
+      flagPart = " ${flagChar}"
+    }
+  }
+  "${lhs}\"${valPart}\"${flagPart}"
+}
+
+// Format `@supports` condition (`supports-[display:grid]`, `supports-[not(display:grid)]`, `supports-backdrop-filter`)
+fun formatSupportsCondition(raw: &String): String {
+  val trimmed = strTrim(raw)
+  if (trimmed.len == 0u64) { return "" }
+  // Function-like or parenthesized condition like `not(...)`, `selector(...)`, `(display: grid)`
+  val parenIdx = strFindByte(trimmed, 40u8, 0u64)
+  if (parenIdx != null) {
+    val before = strTrim(strSlice(trimmed, 0u64, parenIdx))
+    var allIdent = true
+    val bb = before.utf8
+    for (i in 0u64 until bb.len) {
+      val c = bb[i]
+      if (!(isAsciiAlnum(c) || c == 45u8 || c == 95u8)) { allIdent = false; break }
+    }
+    if (allIdent) {
+      // Pad `not(` -> `not (`
+      if (before == "not") {
+        val rest = strSlice(trimmed, parenIdx, trimmed.len)
+        return "not ${rest}"
+      }
+      return trimmed
+    }
+  }
+  if (strContainsByte(trimmed, 58u8)) {
+    return "(${trimmed})"
+  }
+  "(${trimmed}: var(--tw))"
+}
+
+// ---- Variant Sorting (`Variants.compare`) ----
+
+fun VariantRegistry.variantOrder(&this, pool: &VariantPool, vid: U64): U64 {
+  val vn = pool.nodes[vid].share()
+  when (vn.kind) {
+    VarKind.Arbitrary -> 1000000u64
+    VarKind.Static -> {
+      val def = this.getDef(vn.root)
+      if (def != null) { def.order } else { 999999u64 }
+    }
+    VarKind.Functional -> {
+      val def = this.getDef(vn.root)
+      if (def != null) { def.order } else { 999999u64 }
+    }
+    VarKind.Compound -> {
+      val def = this.getDef(vn.root)
+      if (def != null) { def.order } else { 999999u64 }
+    }
+  }
+}
+
+fun VariantRegistry.compareVariants(&this, pool: &VariantPool, aId: U64, zId: U64, theme: &Theme, fuel: U64): I32 decreases (fuel) {
+  if (aId == zId || fuel == 0u64) { return 0i32 }
+  val a = pool.nodes[aId].share()
+  val z = pool.nodes[zId].share()
+  val ordA = this.variantOrder(pool, aId)
+  val ordZ = this.variantOrder(pool, zId)
+  if (ordA != ordZ) {
+    return if (ordA < ordZ) { -1i32 } else { 1i32 }
+  }
+  // Same order slot! Check special group comparators
+  if (ordA == this.meta[VREG_BP_MAX_ORDER] && ordA != 0u64) {
+    val da = this.getDef(a.root)
+    val dz = this.getDef(z.root)
+    if (da != null && dz != null) {
+      val wa = resolveBreakpointWidth(a, theme, da) ?: ""
+      val wz = resolveBreakpointWidth(z, theme, dz) ?: ""
+      return compareBreakpointValues(wa, wz, true)
+    }
+  }
+  if (ordA == this.meta[VREG_BP_MIN_ORDER] && ordA != 0u64) {
+    val da = this.getDef(a.root)
+    val dz = this.getDef(z.root)
+    if (da != null && dz != null) {
+      val wa = resolveBreakpointWidth(a, theme, da) ?: ""
+      val wz = resolveBreakpointWidth(z, theme, dz) ?: ""
+      return compareBreakpointValues(wa, wz, false)
+    }
+  }
+  if (ordA == this.meta[VREG_CQ_MAX_ORDER] && ordA != 0u64) {
+    val wa = resolveContainerWidth(a, theme) ?: ""
+    val wz = resolveContainerWidth(z, theme) ?: ""
+    val cmp = compareBreakpointValues(wa, wz, true)
+    if (cmp != 0i32) { return cmp }
+    return naturalCompare(a.modifier.value, z.modifier.value)
+  }
+  if (ordA == this.meta[VREG_CQ_MIN_ORDER] && ordA != 0u64) {
+    val wa = resolveContainerWidth(a, theme) ?: ""
+    val wz = resolveContainerWidth(z, theme) ?: ""
+    val cmp = compareBreakpointValues(wa, wz, false)
+    if (cmp != 0i32) { return cmp }
+    return naturalCompare(a.modifier.value, z.modifier.value)
+  }
+  // Compound variants with same outer root compare inner variants
+  if (a.kind == VarKind.Compound && z.kind == VarKind.Compound) {
+    val innerCmp = this.compareVariants(pool, a.innerId, z.innerId, theme, fuel - 1u64)
+    if (innerCmp != 0i32) { return innerCmp }
+    return naturalCompare(a.modifier.value, z.modifier.value)
+  }
+  if (a.kind == VarKind.Arbitrary && z.kind == VarKind.Arbitrary) {
+    return naturalCompare(a.selector, z.selector)
+  }
+  if (a.valStr != z.valStr) {
+    return naturalCompare(a.valStr, z.valStr)
+  }
+  naturalCompare(a.modifier.value, z.modifier.value)
+}
+
+// ---- Applying a Variant to a Rule's Body ----
+
+// Substitute `@slot` inside cloned custom-variant AST nodes with `body`
+private fun substituteSlot(arena: &mut AstArena, nodeIds: &Buf<U64>, body: &Buf<U64>, fuel: U64): Buf<U64> decreases (fuel) {
+  var out = Buf<U64>()
+  if (fuel == 0u64) { return out }
+  for (i in 0u64 until nodeIds.len) {
+    val id = nodeIds[i]
+    val node = arena.nodes[id].share()
+    if (node.kind == NodeKind.AtRule && node.name == "@slot") {
+      val clonedBody = arena.cloneList(body)
+      for (bi in 0u64 until clonedBody.len) {
+        out.push(clonedBody[bi])
+      }
+    } else if (node.kind == NodeKind.Rule || node.kind == NodeKind.AtRule || node.kind == NodeKind.Context) {
+      val newKids = substituteSlot(arena, node.children, body, fuel - 1u64)
+      val nid = arena.nodes.len
+      arena.nodes.push(AstNode(node.kind, node.name.share(), node.value.share(), node.important, node.flags, newKids))
+      out.push(nid)
+    } else {
+      out.push(arena.cloneNode(id, 32u64))
+    }
+  }
+  out
+}
+
+// Replace `&` with `replacement` inside a CSS selector string (respecting quotes)
+fun replaceAmpersand(sel: &String, replacement: &String): String {
+  val b = sel.utf8
+  val n = b.len
+  var out = strBufCap(n + replacement.len)
+  var i = 0u64
+  while (i < n) decreases (n - i) {
+    val c = b[i]
+    if (c == 39u8 || c == 34u8) {
+      val q = c
+      out.pushByte(c)
+      i = i + 1u64
+      while (i < n) decreases (n - i) {
+        out.pushByte(b[i])
+        if (b[i] == 92u8 && i + 1u64 < n) {
+          out.pushByte(b[i + 1u64])
+          i = i + 2u64
+        } else if (b[i] == q) {
+          i = i + 1u64
+          break
+        } else {
+          i = i + 1u64
+        }
+      }
+    } else if (c == 38u8) { // '&'
+      out.pushStr(replacement)
+      i = i + 1u64
+    } else {
+      out.pushByte(c)
+      i = i + 1u64
+    }
+  }
+  out.intoString()
+}
+
+// Wrap a list of child AST nodes in a single Rule(selector, body)
+private fun wrapInRule(arena: &mut AstArena, sel: String, body: Buf<U64>): Buf<U64> {
+  var out = Buf<U64>()
+  out.push(arena.addRule(sel, body))
+  out
+}
+
+// Wrap a list of child AST nodes in a single AtRule(name, params, body)
+private fun wrapInAtRule(arena: &mut AstArena, name: String, params: String, body: Buf<U64>): Buf<U64> {
+  var out = Buf<U64>()
+  out.push(arena.addAtRule(name, params, body))
+  out
+}
+
+// Apply a single static built-in variant (returning null if invalid)
+private fun applyStaticBuiltin(
+  name: &String,
+  arena: &mut AstArena,
+  body: Buf<U64>,
+  inCompound: Bool,
+): Buf<U64>? {
+  if (name == "*") { return wrapInRule(arena, ":is(& > *)", body) }
+  if (name == "**") { return wrapInRule(arena, ":is(& *)", body) }
+
+  // Pseudo-elements
+  if (name == "first-letter") { return wrapInRule(arena, "&::first-letter", body) }
+  if (name == "first-line") { return wrapInRule(arena, "&::first-line", body) }
+  if (name == "marker") {
+    return wrapInRule(arena, "& *::marker, &::marker, & *::-webkit-details-marker, &::-webkit-details-marker", body)
+  }
+  if (name == "selection") { return wrapInRule(arena, "& *::selection, &::selection", body) }
+  if (name == "file") { return wrapInRule(arena, "&::file-selector-button", body) }
+  if (name == "placeholder") { return wrapInRule(arena, "&::placeholder", body) }
+  if (name == "backdrop") { return wrapInRule(arena, "&::backdrop", body) }
+  if (name == "details-content") { return wrapInRule(arena, "&::details-content", body) }
+  if (name == "before" || name == "after") {
+    var inner = Buf<U64>()
+    inner.push(arena.addAtRootProperty("--tw-content", "\"\"", "*"))
+    inner.push(arena.addDecl("content", "var(--tw-content)", false))
+    for (i in 0u64 until body.len) { inner.push(body[i]) }
+    return wrapInRule(arena, "&::${name}", inner)
+  }
+
+  // Structural pseudo-classes
+  if (name == "first") { return wrapInRule(arena, "&:first-child", body) }
+  if (name == "last") { return wrapInRule(arena, "&:last-child", body) }
+  if (name == "only") { return wrapInRule(arena, "&:only-child", body) }
+  if (name == "odd") { return wrapInRule(arena, "&:nth-child(odd)", body) }
+  if (name == "even") { return wrapInRule(arena, "&:nth-child(even)", body) }
+  if (name == "first-of-type" || name == "last-of-type" || name == "only-of-type") {
+    return wrapInRule(arena, "&:${name}", body)
+  }
+
+  // State & interaction pseudo-classes
+  if (name == "open") { return wrapInRule(arena, "&:is([open], :popover-open, :open)", body) }
+  if (name == "inert") { return wrapInRule(arena, "&:is([inert], [inert] *)", body) }
+  if (name == "hover") {
+    if (inCompound) {
+      return wrapInRule(arena, "&:hover", body)
+    }
+    val innerMedia = wrapInAtRule(arena, "@media", "(hover: hover)", body)
+    return wrapInRule(arena, "&:hover", innerMedia)
+  }
+  if (name == "visited" || name == "target" || name == "default" || name == "checked" ||
+      name == "indeterminate" || name == "placeholder-shown" || name == "autofill" ||
+      name == "optional" || name == "required" || name == "valid" || name == "invalid" ||
+      name == "user-valid" || name == "user-invalid" || name == "in-range" ||
+      name == "out-of-range" || name == "read-only" || name == "empty" ||
+      name == "focus-within" || name == "focus" || name == "focus-visible" ||
+      name == "active" || name == "enabled" || name == "disabled") {
+    return wrapInRule(arena, "&:${name}", body)
+  }
+
+  // Media queries & direction
+  if (name == "motion-safe") { return wrapInAtRule(arena, "@media", "(prefers-reduced-motion: no-preference)", body) }
+  if (name == "motion-reduce") { return wrapInAtRule(arena, "@media", "(prefers-reduced-motion: reduce)", body) }
+  if (name == "contrast-more") { return wrapInAtRule(arena, "@media", "(prefers-contrast: more)", body) }
+  if (name == "contrast-less") { return wrapInAtRule(arena, "@media", "(prefers-contrast: less)", body) }
+  if (name == "portrait") { return wrapInAtRule(arena, "@media", "(orientation: portrait)", body) }
+  if (name == "landscape") { return wrapInAtRule(arena, "@media", "(orientation: landscape)", body) }
+  if (name == "ltr") { return wrapInRule(arena, "&:where(:dir(ltr), [dir=\"ltr\"], [dir=\"ltr\"] *)", body) }
+  if (name == "rtl") { return wrapInRule(arena, "&:where(:dir(rtl), [dir=\"rtl\"], [dir=\"rtl\"] *)", body) }
+  if (name == "dark") { return wrapInAtRule(arena, "@media", "(prefers-color-scheme: dark)", body) }
+  if (name == "starting") { return wrapInAtRule(arena, "@starting-style", "", body) }
+  if (name == "print") { return wrapInAtRule(arena, "@media", "print", body) }
+  if (name == "forced-colors") { return wrapInAtRule(arena, "@media", "(forced-colors: active)", body) }
+  if (name == "inverted-colors") { return wrapInAtRule(arena, "@media", "(inverted-colors: inverted)", body) }
+  if (name == "pointer-none") { return wrapInAtRule(arena, "@media", "(pointer: none)", body) }
+  if (name == "pointer-coarse") { return wrapInAtRule(arena, "@media", "(pointer: coarse)", body) }
+  if (name == "pointer-fine") { return wrapInAtRule(arena, "@media", "(pointer: fine)", body) }
+  if (name == "any-pointer-none") { return wrapInAtRule(arena, "@media", "(any-pointer: none)", body) }
+  if (name == "any-pointer-coarse") { return wrapInAtRule(arena, "@media", "(any-pointer: coarse)", body) }
+  if (name == "any-pointer-fine") { return wrapInAtRule(arena, "@media", "(any-pointer: fine)", body) }
+  if (name == "noscript") { return wrapInAtRule(arena, "@media", "(scripting: none)", body) }
+
+  null
+}
+
+// Negate a single media/supports/container query condition for `not-*`
+private fun negateAtParams(atName: &String, params: &String): String? {
+  val trimmed = strTrim(params)
+  if (trimmed.len == 0u64) { return null }
+  if (atName == "@media") {
+    if (strStartsWith(trimmed, "not ")) {
+      return strTrim(strSlice(trimmed, 4u64, trimmed.len))
+    }
+    return "not ${trimmed}"
+  }
+  if (atName == "@supports") {
+    if (strStartsWith(trimmed, "not ")) {
+      return strTrim(strSlice(trimmed, 4u64, trimmed.len))
+    }
+    return "not (${trimmed})"
+  }
+  if (atName == "@container") {
+    val lp = strFindByte(trimmed, 40u8, 0u64) ?: return null
+    val cname = strTrim(strSlice(trimmed, 0u64, lp))
+    val cond = strTrim(strSlice(trimmed, lp, trimmed.len))
+    if (cname.len > 0u64) {
+      return "${cname} not ${cond}"
+    }
+    return "not ${cond}"
+  }
+  null
+}
+
+// Normalize inner selector for `&:not(...)`, `:where(...) &`, `&:has(...)`
+private fun stripLeadingAmp(sel: &String): String {
+  val t = strTrim(sel)
+  if (strStartsWith(t, "&:is(") && strEndsWith(t, ")")) {
+    return strSlice(t, 5u64, t.len - 1u64)
+  }
+  if (strStartsWith(t, "&")) {
+    return strSlice(t, 1u64, t.len)
+  }
+  t
+}
+
+// Apply a single VariantNode from `pool` to `body` nodes!
+fun applyVariant(
+  vid: U64,
+  pool: &VariantPool,
+  vreg: &VariantRegistry,
+  theme: &Theme,
+  arena: &mut AstArena,
+  body: Buf<U64>,
+  inCompound: Bool,
+  fuel: U64,
+): Buf<U64>? decreases (fuel) {
+  if (fuel == 0u64) { return null }
+  val vn = pool.nodes[vid].share()
+
+  when (vn.kind) {
+    VarKind.Arbitrary -> {
+      if (vn.relative && !inCompound) { return null }
+      if (strStartsWith(vn.selector, "@")) {
+        val (atName, atParams) = parseAtRuleHeader(vn.selector)
+        return wrapInAtRule(arena, atName, atParams, body)
+      }
+      val sel = if (vn.relative) { "& ${vn.selector}" } else { vn.selector.share() }
+      return wrapInRule(arena, sel, body)
+    }
+
+    VarKind.Static -> {
+      val def = vreg.getDef(vn.root) ?: return null
+      if (def.implKind == VIMPL_BREAKPOINT) {
+        return wrapInAtRule(arena, "@media", "(width >= ${def.bpValue})", body)
+      }
+      if (def.implKind == VIMPL_CUSTOM_SELS) {
+        var out = Buf<U64>()
+        for (i in 0u64 until def.customSelectors.len) {
+          val s = def.customSelectors[i].share()
+          val clonedBody = if (i == 0u64) { body.share() } else { arena.cloneList(body) }
+          if (strStartsWith(s, "@")) {
+            val (atName, atParams) = parseAtRuleHeader(s)
+            out.push(arena.addAtRule(atName, atParams, clonedBody))
+          } else {
+            out.push(arena.addRule(s, clonedBody))
+          }
+        }
+        return out
+      }
+      if (def.implKind == VIMPL_CUSTOM_AST) {
+        return substituteSlot(arena, def.customAstNodes, body, 32u64)
+      }
+      return applyStaticBuiltin(vn.root, arena, body, inCompound)
+    }
+
+    VarKind.Functional -> {
+      val def = vreg.getDef(vn.root) ?: return null
+      val root = vn.root.share()
+
+      if (root == "aria") {
+        if (vn.modifier.kind != ModKind.None || vn.valKind == CandValKind.None) { return null }
+        if (vn.valKind == CandValKind.Arbitrary) {
+          val cond = formatAttrCondition(vn.valStr)
+          return wrapInRule(arena, "&[aria-${cond}]", body)
+        }
+        return wrapInRule(arena, "&[aria-${vn.valStr}=\"true\"]", body)
+      }
+
+      if (root == "data") {
+        if (vn.modifier.kind != ModKind.None || vn.valKind == CandValKind.None) { return null }
+        val cond = if (vn.valKind == CandValKind.Arbitrary) { formatAttrCondition(vn.valStr) } else { vn.valStr.share() }
+        return wrapInRule(arena, "&[data-${cond}]", body)
+      }
+
+      if (root == "nth" || root == "nth-last" || root == "nth-of-type" || root == "nth-last-of-type") {
+        if (vn.modifier.kind != ModKind.None || vn.valKind == CandValKind.None) { return null }
+        if (vn.valKind == CandValKind.Named && !isNonNegInt(vn.valStr)) { return null }
+        val pseudo =
+          if (root == "nth") { "nth-child" }
+          else if (root == "nth-last") { "nth-last-child" }
+          else { root.share() }
+        return wrapInRule(arena, "&:${pseudo}(${vn.valStr})", body)
+      }
+
+      if (root == "supports") {
+        if (vn.modifier.kind != ModKind.None || vn.valKind == CandValKind.None) { return null }
+        val cond = formatSupportsCondition(vn.valStr)
+        if (cond.len == 0u64) { return null }
+        return wrapInAtRule(arena, "@supports", cond, body)
+      }
+
+      if (root == "min" || root == "max") {
+        if (vn.modifier.kind != ModKind.None || vn.valKind == CandValKind.None) { return null }
+        val w = resolveBreakpointWidth(vn, theme, def) ?: return null
+        val op = if (root == "min") { ">=" } else { "<" }
+        return wrapInAtRule(arena, "@media", "(width ${op} ${w})", body)
+      }
+
+      if (root == "@" || root == "@min" || root == "@max") {
+        if (vn.valKind == CandValKind.None) { return null }
+        val w = resolveContainerWidth(vn, theme) ?: return null
+        val op = if (root == "@max") { "<" } else { ">=" }
+        val cname = if (vn.modifier.kind != ModKind.None) { "${vn.modifier.value} " } else { "" }
+        return wrapInAtRule(arena, "@container", "${cname}(width ${op} ${w})", body)
+      }
+
+      return null
+    }
+
+    VarKind.Compound -> {
+      val root = vn.root.share()
+
+      if (root == "group" || root == "peer") {
+        val wrapped = applyVariant(vn.innerId, pool, vreg, theme, arena, body, false, fuel - 1u64) ?: return null
+        if (wrapped.len != 1u64) { return null }
+        val innerNode = arena.nodes[wrapped[0]].share()
+        if (innerNode.kind != NodeKind.Rule) { return null }
+        if (strContains(innerNode.name, "::")) { return null }
+        val pfx = if (theme.prefix.len > 0u64) { "${theme.prefix}\\:" } else { "" }
+        val cls = if (vn.modifier.kind != ModKind.None) {
+          val rawCls = "${root}/${vn.modifier.value}"
+          ".${pfx}${cssEscape(rawCls)}"
+        } else {
+          ".${pfx}${root}"
+        }
+        val replaced = replaceAmpersand(innerNode.name, ":where(${cls})")
+        val comb = if (root == "group") { " *" } else { " ~ *" }
+        return wrapInRule(arena, "&:is(${replaced}${comb})", innerNode.children.share())
+      }
+
+      // Evaluate inner variant against a placeholder marker to inspect its wrapper
+      var probeBody = Buf<U64>()
+      val wrapped = applyVariant(vn.innerId, pool, vreg, theme, arena, probeBody, true, fuel - 1u64) ?: return null
+      if (wrapped.len != 1u64) { return null }
+      val innerNode = arena.nodes[wrapped[0]].share()
+
+      if (root == "not") {
+        if (vn.modifier.kind != ModKind.None) { return null }
+        if (innerNode.kind == NodeKind.Rule) {
+          if (strContains(innerNode.name, "::")) { return null }
+          val cond = replaceAmpersand(innerNode.name, "*")
+          return wrapInRule(arena, "&:not(${cond})", body)
+        }
+        if (innerNode.kind == NodeKind.AtRule) {
+          val negParams = negateAtParams(innerNode.name, innerNode.value) ?: return null
+          return wrapInAtRule(arena, innerNode.name.share(), negParams, body)
+        }
+        return null
+      }
+
+      if (root == "in") {
+        if (vn.modifier.kind != ModKind.None) { return null }
+        if (innerNode.kind != NodeKind.Rule) { return null }
+        val whereArg = strTrim(replaceAmpersand(innerNode.name, "*"))
+        return wrapInRule(arena, ":where(${whereArg}) &", body)
+      }
+
+      if (root == "has") {
+        if (vn.modifier.kind != ModKind.None) { return null }
+        if (innerNode.kind != NodeKind.Rule) { return null }
+        val innerSel = stripLeadingAmp(innerNode.name)
+        val hasArg = strTrim(innerSel)
+        return wrapInRule(arena, "&:has(${hasArg})", body)
+      }
+
+      return null
+    }
+  }
+}
