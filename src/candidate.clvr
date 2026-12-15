@@ -377,13 +377,18 @@ fun parseCandidates(
     val innerPar = strSlice(lhs, dashPar + 2u64, lhs.len - 1u64)
     val colonSegs = segment(innerPar, 58u8)
     var dt = ""
+    var hasDt = false
     var varName = innerPar.share()
     if (colonSegs.len == 2u64) {
+      hasDt = true
       dt = colonSegs[0].share()
       varName = colonSegs[1].share()
+      if (dt.len == 0u64) { return results }
+    } else if (colonSegs.len > 2u64) {
+      return results
     }
     if (!strStartsWith(varName, "--") || !isValidArbitrary(varName)) { return results }
-    val wrapped = if (dt.len == 0u64) { "[var(${varName})]" } else { "[${dt}:var(${varName})]" }
+    val wrapped = if (!hasDt) { "[var(${varName})]" } else { "[${dt}:var(${varName})]" }
     splits.push(RootSplit(root, true, wrapped))
   } else {
     splits = findRootSplits(lhs) { k -> isFuncUtil(k) }

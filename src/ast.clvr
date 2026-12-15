@@ -656,11 +656,14 @@ private fun stripCssComments(s: &String): String {
     } else if (c == 47u8 && i + 1u64 < n && b[i + 1u64] == 42u8) {
       i = i + 2u64
       while (i < n) decreases (n - i) {
-        if (b[i] == 42u8 && i + 1u64 < n && b[i + 1u64] == 47u8) {
+        if (b[i] == 92u8) {
+          i = if (i + 2u64 <= n) { i + 2u64 } else { n }
+        } else if (b[i] == 42u8 && i + 1u64 < n && b[i + 1u64] == 47u8) {
           i = i + 2u64
           break
+        } else {
+          i = i + 1u64
         }
-        i = i + 1u64
       }
     } else {
       out.pushByte(c)

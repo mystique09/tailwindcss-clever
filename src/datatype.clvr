@@ -13,8 +13,7 @@ fun isAngleUnit(u: &String): Bool =
 fun isCssLength(value: &String): Bool {
   if (hasMathFunction(value)) { return true }
   val d = parseDimension(value)
-  if (!d.valid) { return false }
-  if (d.unit.len == 0u64) { return d.intVal == 0u64 && d.fracVal == 0u64 }
+  if (!d.valid || d.unit.len == 0u64) { return false }
   isLengthUnit(d.unit)
 }
 
@@ -75,9 +74,9 @@ fun isCssPosition(value: &String): Bool {
   val parts = segment(value, 32u8)
   var count = 0u64
   for (i in 0u64 until parts.len) {
-    val p = strTrim(parts[i])
+    val p = parts[i].share()
     if (p.len == 0u64) {
-      // skip empty
+      return false
     } else if (strStartsWith(p, "var(")) {
       // var allowed alongside position tokens
     } else if (p == "center" || p == "top" || p == "right" || p == "bottom" || p == "left" ||
@@ -175,12 +174,8 @@ fun isCssFamilyName(value: &String): Bool {
   count > 0u64
 }
 
-fun isCssGenericName(value: &String): Bool {
-  value == "serif" || value == "sans-serif" || value == "monospace" || value == "cursive" ||
-  value == "fantasy" || value == "system-ui" || value == "ui-serif" || value == "ui-sans-serif" ||
-  value == "ui-monospace" || value == "ui-rounded" || value == "math" || value == "emoji" ||
-  value == "fangsong"
-}
+fun isCssGenericName(value: &String): Bool =
+  inWordList(value, "|serif|sans-serif|monospace|cursive|fantasy|system-ui|ui-serif|ui-sans-serif|ui-monospace|ui-rounded|math|emoji|fangsong|")
 
 fun isCssAbsoluteSize(value: &String): Bool {
   value == "xx-small" || value == "x-small" || value == "small" || value == "medium" ||

@@ -211,8 +211,10 @@ fun Theme.unprefixKey(&this, key: &String): String {
     val rest = strSlice(key, pfx.len, key.len)
     return "--${rest}"
   }
-  key.share()
+  ""
 }
+
+fun Theme.liveCount(&this): U64 = this.index.meta[0]
 
 fun Theme.clearNamespace(&mut this, ns: &String, clearOptions: U32) {
   for (i in 0u64 until this.entries.len) {
@@ -966,9 +968,9 @@ fun defaultPreflightCss(): String {
   sb.pushStr("::-webkit-datetime-edit, ::-webkit-datetime-edit-year-field, ::-webkit-datetime-edit-month-field, ::-webkit-datetime-edit-day-field, ::-webkit-datetime-edit-hour-field, ::-webkit-datetime-edit-minute-field, ::-webkit-datetime-edit-second-field, ::-webkit-datetime-edit-millisecond-field, ::-webkit-datetime-edit-meridiem-field { padding-block: 0; }\n")
   sb.pushStr("::-webkit-calendar-picker-indicator { line-height: 1; }\n")
   sb.pushStr(":-moz-ui-invalid { box-shadow: none; }\n")
-  sb.pushStr("button, input:where([type='button'], [type='reset'], [type='submit']), ::file-selector-button { appearance: button; }\n")
+  sb.pushStr("button, input:where([type=\"button\"], [type=\"reset\"], [type=\"submit\"]), ::file-selector-button { appearance: button; }\n")
   sb.pushStr("::-webkit-inner-spin-button, ::-webkit-outer-spin-button { height: auto; }\n")
-  sb.pushStr("[hidden]:where(:not([hidden='until-found'])) { display: none !important; }\n")
+  sb.pushStr("[hidden]:where(:not([hidden=\"until-found\"])) { display: none !important; }\n")
   sb.intoString()
 }
 

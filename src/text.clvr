@@ -506,14 +506,18 @@ fun cssUnescape(input: &String): String {
           count = count + 1u64
         }
         // optional trailing single whitespace after hex escape
+        var hadWs = false
         if (j < n && isAsciiWs(b[j])) {
+          hadWs = true
           if (b[j] == 13u8 && j + 1u64 < n && b[j + 1u64] == 10u8) {
             j = j + 2u64
           } else {
             j = j + 1u64
           }
         }
-        if (cp == 0u64 || cp > 0x10ffffu64) {
+        if (count == 1u64 && !hadWs) {
+          out.pushByte(next)
+        } else if (cp == 0u64 || cp > 0x10ffffu64) {
           out.pushUtf8Char(0xfffdu32)
         } else {
           out.pushUtf8Char(cp.truncU32())
@@ -567,7 +571,7 @@ fun isQuarterStep(s: &String): Bool {
   fracPart == "25" || fracPart == "5" || fracPart == "75"
 }
 
-// Strict CSS number syntax: [+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?
+// Strict CSS number syntax matching upstream HAS_NUMBER: [+-]?\d*\.?\d+([eE][+-]?\d+)?
 fun isCssNumber(s: &String): Bool {
   val b = s.utf8
   val n = b.len
@@ -577,19 +581,21 @@ fun isCssNumber(s: &String): Bool {
     i = i + 1u64
     if (i >= n) { return false }
   }
-  var hasDigits = false
+  var hasIntDigits = false
   while (i < n && isAsciiDigit(b[i])) decreases (n - i) {
-    hasDigits = true
+    hasIntDigits = true
     i = i + 1u64
   }
+  var hasFracDigits = false
   if (i < n && b[i] == 46u8) {
     i = i + 1u64
     while (i < n && isAsciiDigit(b[i])) decreases (n - i) {
-      hasDigits = true
+      hasFracDigits = true
       i = i + 1u64
     }
+    if (!hasFracDigits) { return false }
   }
-  if (!hasDigits) { return false }
+  if (!hasIntDigits && !hasFracDigits) { return false }
   if (i < n && (b[i] == 101u8 || b[i] == 69u8)) { // 'e' or 'E'
     i = i + 1u64
     if (i < n && (b[i] == 43u8 || b[i] == 45u8)) { i = i + 1u64 }
@@ -603,7 +609,7 @@ fun isCssNumber(s: &String): Bool {
   i == n
 }
 
-// Parse a decimal number into fixed-point hundredths or parse integer prefix for dimension sorting.
+// Parse a decimal number (with optional scientific notation) + unit for dimension checks.
 data DimParts(val valid: Bool, val neg: Bool, val intVal: U64, val fracVal: U64, val unit: String)
 
 fun parseDimension(s: &String): DimParts {
@@ -619,9 +625,9 @@ fun parseDimension(s: &String): DimParts {
     i = i + 1u64
   }
   var intVal = 0u64
-  var hasDigits = false
+  var hasIntDigits = false
   while (i < n && isAsciiDigit(b[i])) decreases (n - i) {
-    hasDigits = true
+    hasIntDigits = true
     val d = (b[i] - 48u8).toU64()
     if (intVal < 1000000000000u64) {
       intVal = intVal * 10u64 + d
@@ -630,10 +636,11 @@ fun parseDimension(s: &String): DimParts {
   }
   var fracVal = 0u64
   var fracScale = 100000u64
+  var hasFracDigits = false
   if (i < n && b[i] == 46u8) {
     i = i + 1u64
     while (i < n && isAsciiDigit(b[i])) decreases (n - i) {
-      hasDigits = true
+      hasFracDigits = true
       val d = (b[i] - 48u8).toU64()
       if (fracScale >= 10u64) {
         fracScale = fracScale / 10u64
@@ -641,8 +648,22 @@ fun parseDimension(s: &String): DimParts {
       }
       i = i + 1u64
     }
+    if (!hasFracDigits) { return DimParts(false, false, 0u64, 0u64, "") }
   }
-  if (!hasDigits) { return DimParts(false, false, 0u64, 0u64, "") }
+  if (!hasIntDigits && !hasFracDigits) { return DimParts(false, false, 0u64, 0u64, "") }
+  // Optional scientific notation exponent ([eE][+-]?\d+) before unit (e.g. `1e2px`, `2e-1rem`)
+  if (i < n && (b[i] == 101u8 || b[i] == 69u8)) {
+    var ei = i + 1u64
+    if (ei < n && (b[ei] == 43u8 || b[ei] == 45u8)) { ei = ei + 1u64 }
+    var expDigits = false
+    while (ei < n && isAsciiDigit(b[ei])) decreases (n - ei) {
+      expDigits = true
+      ei = ei + 1u64
+    }
+    if (expDigits) {
+      i = ei
+    }
+  }
   val unitStart = i
   if (i < n && b[i] == 37u8) {
     i = i + 1u64
@@ -703,7 +724,8 @@ fun compareBreakpointValues(a: &String, z: &String, desc: Bool): I32 {
   }
   val (aOk, aInt) = parseLeadingInt(a)
   val (zOk, zInt) = parseLeadingInt(z)
-  if (aOk && zOk && aInt != zInt) {
+  if (aOk && zOk) {
+    if (aInt == zInt) { return 0i32 }
     if (desc) {
       return if (zInt < aInt) { -1i32 } else { 1i32 }
     } else {
@@ -713,7 +735,7 @@ fun compareBreakpointValues(a: &String, z: &String, desc: Bool): I32 {
   if (a < z) { -1i32 } else { 1i32 }
 }
 
-// Natural numeric-aware string comparator (Tailwind `pt(a, z)`).
+// Natural numeric-aware string comparator (Tailwind `pt(a, z)` / `utils/compare.ts`).
 fun naturalCompare(a: &String, z: &String): I32 {
   val ab = a.utf8
   val zb = z.utf8
@@ -725,11 +747,13 @@ fun naturalCompare(a: &String, z: &String): I32 {
     val ca = ab[i]
     val cz = zb[j]
     if (isAsciiDigit(ca) && isAsciiDigit(cz)) {
+      val aStart = i
       var na = 0u64
       while (i < al && isAsciiDigit(ab[i])) decreases (al - i) {
         if (na < 1000000000000000u64) { na = na * 10u64 + (ab[i] - 48u8).toU64() }
         i = i + 1u64
       }
+      val zStart = j
       var nz = 0u64
       while (j < zl && isAsciiDigit(zb[j])) decreases (zl - j) {
         if (nz < 1000000000000000u64) { nz = nz * 10u64 + (zb[j] - 48u8).toU64() }
@@ -737,6 +761,11 @@ fun naturalCompare(a: &String, z: &String): I32 {
       }
       if (na != nz) {
         return if (na < nz) { -1i32 } else { 1i32 }
+      }
+      val aNum = strSlice(a, aStart, i)
+      val zNum = strSlice(z, zStart, j)
+      if (aNum != zNum) {
+        return if (aNum < zNum) { -1i32 } else { 1i32 }
       }
     } else if (ca != cz) {
       return if (ca < cz) { -1i32 } else { 1i32 }
@@ -751,15 +780,11 @@ fun naturalCompare(a: &String, z: &String): I32 {
   else { 0i32 }
 }
 
-// ---- Math function whitespace normalization (Tailwind `addWhitespaceAroundMathOperators`) ----
+// ---- Math function whitespace normalization (Tailwind `utils/math-operators.ts`) ----
 
 fun isMathFunctionName(name: &String): Bool {
   val lc = strToLowerAscii(name)
-  lc == "calc" || lc == "min" || lc == "max" || lc == "clamp" ||
-  lc == "mod" || lc == "rem" || lc == "sin" || lc == "cos" ||
-  lc == "tan" || lc == "asin" || lc == "acos" || lc == "atan" ||
-  lc == "atan2" || lc == "pow" || lc == "sqrt" || lc == "hypot" ||
-  lc == "log" || lc == "exp" || lc == "round"
+  inWordList(lc, "|calc|min|max|clamp|mod|rem|sin|cos|tan|asin|acos|atan|atan2|pow|sqrt|hypot|log|exp|round|")
 }
 
 fun hasMathFunction(input: &String): Bool {
@@ -770,7 +795,7 @@ fun hasMathFunction(input: &String): Bool {
   while (i < n) decreases (n - i) {
     if (b[i] == 40u8 && i > 0u64) {
       var start = i
-      while (start > 0u64 && (isAsciiAlnum(b[start - 1u64]) || b[start - 1u64] == 45u8)) decreases (start) {
+      while (start > 0u64 && (isAsciiLower(b[start - 1u64]) || isAsciiDigit(b[start - 1u64]))) decreases (start) {
         start = start - 1u64
       }
       if (start < i) {
@@ -790,120 +815,84 @@ fun addWhitespaceAroundMathOperators(input: &String): String {
   val b = input.utf8
   val n = b.len
   var out = strBufCap(n + 16u64)
-  // Stack of booleans (0u8 / 1u8): whether each open '(' is inside a math function
-  var mathStack = Bytes()
-  var inMath = false
-  // Track the end of numeric/dimension tokens inside math expressions
-  var afterValue = false
-  var afterDim = false
+  // Stack of booleans (0u8 / 1u8): whether the current parenthesized group is formattable math
+  var formattable = Bytes()
+  var valuePos: I64 = -1i64
+  var lastValuePos: I64 = -1i64
   var i = 0u64
   while (i < n) decreases (n - i) {
     val c = b[i]
+    if (isAsciiDigit(c)) {
+      valuePos = i.truncI64()
+    } else if (valuePos >= 0i64 && (c == 37u8 || isAsciiAlpha(c))) {
+      valuePos = i.truncI64()
+    } else {
+      lastValuePos = valuePos
+      valuePos = -1i64
+    }
+
+    val topFmt = formattable.len > 0u64 && formattable[formattable.len - 1u64] == 1u8
+
     if (c == 40u8) { // '('
-      // Inspect identifier immediately before '('
+      out.pushByte(40u8)
       var start = i
-      while (start > 0u64 && (isAsciiAlnum(b[start - 1u64]) || b[start - 1u64] == 45u8)) decreases (start) {
+      while (start > 0u64 && (isAsciiLower(b[start - 1u64]) || isAsciiDigit(b[start - 1u64]))) decreases (start) {
         start = start - 1u64
       }
       val fnName = strSlice(input, start, i)
-      val isMath = if (fnName.len > 0u64) { isMathFunctionName(fnName) } else { inMath }
-      mathStack.push(if (isMath) { 1u8 } else { 0u8 })
-      inMath = isMath
-      afterValue = false
-      afterDim = false
-      out.pushByte(c)
-      i = i + 1u64
+      if (fnName.len > 0u64 && isMathFunctionName(fnName)) {
+        formattable.push(1u8)
+      } else if (topFmt && fnName.len == 0u64) {
+        formattable.push(1u8)
+      } else {
+        formattable.push(0u8)
+      }
     } else if (c == 41u8) { // ')'
-      val _ = mathStack.pop()
-      inMath = mathStack.len > 0u64 && mathStack[mathStack.len - 1u64] == 1u8
-      afterValue = true
-      afterDim = false
-      out.pushByte(c)
-      i = i + 1u64
-    } else if (!inMath) {
-      out.pushByte(c)
-      i = i + 1u64
-    } else if (c == 44u8) { // ','
+      out.pushByte(41u8)
+      if (formattable.len > 0u64) {
+        val _p = formattable.pop()
+      }
+    } else if (c == 44u8 && topFmt) { // ','
       out.pushByte(44u8)
-      if (i + 1u64 < n && !isAsciiWs(b[i + 1u64])) {
-        out.pushByte(32u8)
+      out.pushByte(32u8)
+    } else if (c == 32u8 && topFmt && out.len() > 0u64 && out.bytes[out.len() - 1u64] == 32u8) {
+      // skip consecutive spaces
+    } else if (isMathOp(c) && topFmt) {
+      // Find end of output excluding trailing whitespace
+      var tEnd = out.len()
+      while (tEnd > 0u64 && isAsciiWs(out.bytes[tEnd - 1u64])) decreases (tEnd) {
+        tEnd = tEnd - 1u64
       }
-      afterValue = false
-      afterDim = false
-      i = i + 1u64
-    } else if (isAsciiWs(c)) {
-      if (out.len() > 0u64 && out.bytes[out.len() - 1u64] != 32u8 && out.bytes[out.len() - 1u64] != 40u8) {
-        out.pushByte(32u8)
-      }
-      afterDim = false
-      i = i + 1u64
-    } else if (isMathOp(c)) {
-      val prevOut = if (out.len() > 0u64) { out.bytes[out.len() - 1u64] } else { 0u8 }
+      val prev = if (tEnd >= 1u64) { out.bytes[tEnd - 1u64] } else { 0u8 }
+      val prevPrev = if (tEnd >= 2u64) { out.bytes[tEnd - 2u64] } else { 0u8 }
       val next = if (i + 1u64 < n) { b[i + 1u64] } else { 0u8 }
-      val prevRaw = if (i > 0u64) { b[i - 1u64] } else { 0u8 }
-      // Check scientific notation like 1e-5 or 1e+5
-      val isSci = (c == 43u8 || c == 45u8) && (prevRaw == 101u8 || prevRaw == 69u8) && isAsciiDigit(next)
-      // Check CSS custom property --foo or negative prefix after '(' or ',' or another operator
-      val isUnaryOrIdent =
-        (c == 45u8 || c == 43u8) &&
-        (prevOut == 0u8 || prevOut == 40u8 || prevOut == 44u8 || !afterValue) &&
-        !(prevOut == 32u8 && afterValue)
-      // Check hyphen inside identifier like var(--my-var) or foo-bar (never after a dimension like `100svh-120px`)
-      val isHyphenInIdent = !afterDim && c == 45u8 && (isAsciiAlpha(prevRaw) || prevRaw == 45u8 || prevRaw == 95u8) &&
-                            (isAsciiAlnum(next) || next == 45u8 || next == 95u8)
-      if (isSci || isHyphenInIdent || isUnaryOrIdent) {
+      val rawPrev = if (i > 0u64) { b[i - 1u64] } else { 0u8 }
+
+      if ((prev == 101u8 || prev == 69u8) && isAsciiDigit(prevPrev)) {
+        // Scientific notation e.g. `-3.4e-2`
         out.pushByte(c)
-        if (c == 45u8 || c == 43u8) { afterValue = false }
-      } else {
-        // Binary operator: ensure single space before and after
-        if (prevOut != 32u8 && prevOut != 40u8) {
-          out.pushByte(32u8)
-        }
+      } else if (isMathOp(prev)) {
+        // Preceded by another operator
         out.pushByte(c)
-        if (next != 0u8 && !isAsciiWs(next) && next != 41u8) {
-          out.pushByte(32u8)
-        }
-        afterValue = false
-      }
-      afterDim = false
-      i = i + 1u64
-    } else if (isAsciiDigit(c) || c == 46u8) {
-      // Consume number + optional unit (% or alpha)
-      out.pushByte(c)
-      i = i + 1u64
-      while (i < n && (isAsciiDigit(b[i]) || b[i] == 46u8)) decreases (n - i) {
-        out.pushByte(b[i])
-        i = i + 1u64
-      }
-      if (i < n && (b[i] == 101u8 || b[i] == 69u8) && i + 1u64 < n) {
-        val en = b[i + 1u64]
-        if (isAsciiDigit(en) || ((en == 43u8 || en == 45u8) && i + 2u64 < n && isAsciiDigit(b[i + 2u64]))) {
-          out.pushByte(b[i])
-          i = i + 1u64
-          if (b[i] == 43u8 || b[i] == 45u8) { out.pushByte(b[i]); i = i + 1u64 }
-          while (i < n && isAsciiDigit(b[i])) decreases (n - i) {
-            out.pushByte(b[i])
-            i = i + 1u64
-          }
-        }
-      }
-      if (i < n && b[i] == 37u8) {
-        out.pushByte(37u8)
-        i = i + 1u64
+      } else if (prev == 40u8 || prev == 44u8) {
+        // Beginning of argument
+        out.pushByte(c)
+      } else if (rawPrev == 32u8) {
+        // Space already before operator in input
+        out.pushByte(c)
+        out.pushByte(32u8)
+      } else if (isAsciiDigit(prev) || isAsciiDigit(next) || prev == 41u8 || next == 40u8 ||
+                 isMathOp(next) || (lastValuePos >= 0i64 && lastValuePos.truncU64() + 1u64 == i)) {
+        out.pushByte(32u8)
+        out.pushByte(c)
+        out.pushByte(32u8)
       } else {
-        while (i < n && isAsciiAlpha(b[i])) decreases (n - i) {
-          out.pushByte(b[i])
-          i = i + 1u64
-        }
+        out.pushByte(c)
       }
-      afterValue = true
-      afterDim = true
     } else {
       out.pushByte(c)
-      afterValue = isAsciiAlnum(c) || c == 95u8 || c == 37u8
-      afterDim = false
-      i = i + 1u64
     }
+    i = i + 1u64
   }
   out.intoString()
 }
@@ -999,7 +988,7 @@ fun decodeArbitraryValue(s: &String): String {
       while (i < n) decreases (n - i) {
         val qc = b[i]
         if (qc == 92u8 && i + 1u64 < n) {
-          if (b[i + 1u64] == 95u8) {
+          if (b[i + 1u64] == 95u8 && curMode != 1u8) {
             out.pushByte(95u8)
           } else {
             out.pushByte(qc)
@@ -1036,8 +1025,10 @@ fun decodeArbitraryValue(s: &String): String {
       out.pushByte(40u8)
       i = i + 1u64
     } else if (c == 41u8) {
-      val _ = modeStack.pop()
-      out.pushByte(41u8)
+      if (modeStack.len > 0u64) {
+        val _ = modeStack.pop()
+        out.pushByte(41u8)
+      }
       i = i + 1u64
     } else if (c == 44u8) {
       if (modeStack.len > 0u64 && modeStack[modeStack.len - 1u64] == 2u8) {
@@ -1046,7 +1037,12 @@ fun decodeArbitraryValue(s: &String): String {
       out.pushByte(44u8)
       i = i + 1u64
     } else if (c == 92u8 && i + 1u64 < n && b[i + 1u64] == 95u8) {
-      out.pushByte(95u8)
+      if (curMode == 1u8) {
+        out.pushByte(92u8)
+        out.pushByte(95u8)
+      } else {
+        out.pushByte(95u8)
+      }
       i = i + 2u64
     } else if (c == 95u8) {
       if (curMode == 0u8) { out.pushByte(32u8) } else { out.pushByte(95u8) }
@@ -1075,11 +1071,11 @@ private fun parseSignedI64(s: &String): I64? {
   if (neg) { 0i64 - v } else { v }
 }
 
-private fun braceExpandOne(pattern: &String, fuel: U64): Buf<String> decreases (fuel) {
+private fun braceExpandOne(pattern: &String, fuel: U64): Result<Buf<String>, String> decreases (fuel) {
   var results = Buf<String>()
   if (fuel == 0u64) {
     results.push(pattern.share())
-    return results
+    return Ok(results)
   }
   val b = pattern.utf8
   val n = b.len
@@ -1103,65 +1099,68 @@ private fun braceExpandOne(pattern: &String, fuel: U64): Buf<String> decreases (
   }
   val oIdx = openIdx
   val cIdx = closeIdx
-  if (oIdx == null || cIdx == null) {
+  if (oIdx == null) {
     results.push(pattern.share())
-    return results
+    return Ok(results)
+  }
+  if (cIdx == null) {
+    return Err("The pattern `${pattern}` is not balanced.")
   }
   val prefix = strSlice(pattern, 0u64, oIdx)
   val inner = strSlice(pattern, oIdx + 1u64, cIdx)
   val suffix = strSlice(pattern, cIdx + 1u64, n)
 
   var choices = Buf<String>()
-  val segs = segment(inner, 44u8) // ','
-  if (segs.len > 1u64) {
-    for (k in 0u64 until segs.len) {
-      choices.push(segs[k].share())
-    }
-  } else {
-    // Check numeric range `a..b` or `a..b..step`
-    val dotDot = strFind(inner, "..", 0u64)
-    if (dotDot != null) {
-      val s1 = strSlice(inner, 0u64, dotDot)
-      val rest = strSlice(inner, dotDot + 2u64, inner.len)
-      val dotDot2 = strFind(rest, "..", 0u64)
-      val s2 = if (dotDot2 != null) { strSlice(rest, 0u64, dotDot2) } else { rest.share() }
-      val s3 = if (dotDot2 != null) { strSlice(rest, dotDot2 + 2u64, rest.len) } else { "1" }
-      val a = parseSignedI64(s1)
-      val z = parseSignedI64(s2)
-      val st = parseSignedI64(s3)
-      if (a != null && z != null && st != null && st != 0i64) {
-        val step = if (st < 0i64) { 0i64 - st } else { st }
-        var cur = a
-        var guard = 0u64
-        if (a <= z) {
-          while (cur <= z && guard < 10000u64) decreases (10000u64 - guard) {
-            var sb = strBuf()
-            if (cur < 0i64) { sb.pushByte(45u8); sb.pushU64((0i64 - cur).truncU64()) }
-            else { sb.pushU64(cur.truncU64()) }
-            choices.push(sb.intoString())
-            cur = cur + step
-            guard = guard + 1u64
-          }
-        } else {
-          while (cur >= z && guard < 10000u64) decreases (10000u64 - guard) {
-            var sb = strBuf()
-            if (cur < 0i64) { sb.pushByte(45u8); sb.pushU64((0i64 - cur).truncU64()) }
-            else { sb.pushU64(cur.truncU64()) }
-            choices.push(sb.intoString())
-            cur = cur - step
-            guard = guard + 1u64
-          }
+  // Check numeric range `a..b` or `a..b..step` first (exact match to upstream NUMERICAL_RANGE)
+  var isRange = false
+  val dotDot = strFind(inner, "..", 0u64)
+  if (dotDot != null && !strContainsByte(inner, 44u8) && !strContainsByte(inner, 123u8)) {
+    val s1 = strSlice(inner, 0u64, dotDot)
+    val rest = strSlice(inner, dotDot + 2u64, inner.len)
+    val dotDot2 = strFind(rest, "..", 0u64)
+    val s2 = if (dotDot2 != null) { strSlice(rest, 0u64, dotDot2) } else { rest.share() }
+    val s3 = if (dotDot2 != null) { strSlice(rest, dotDot2 + 2u64, rest.len) } else { "1" }
+    val a = parseSignedI64(s1)
+    val z = parseSignedI64(s2)
+    val st = parseSignedI64(s3)
+    if (a != null && z != null && st != null) {
+      if (st == 0i64) {
+        return Err("Step cannot be zero in sequence expansion.")
+      }
+      isRange = true
+      val step = if (st < 0i64) { 0i64 - st } else { st }
+      var cur = a
+      var guard = 0u64
+      if (a <= z) {
+        while (cur <= z && guard < 10000u64) decreases (10000u64 - guard) {
+          var sb = strBuf()
+          if (cur < 0i64) { sb.pushByte(45u8); sb.pushU64((0i64 - cur).truncU64()) }
+          else { sb.pushU64(cur.truncU64()) }
+          choices.push(sb.intoString())
+          cur = cur + step
+          guard = guard + 1u64
+        }
+      } else {
+        while (cur >= z && guard < 10000u64) decreases (10000u64 - guard) {
+          var sb = strBuf()
+          if (cur < 0i64) { sb.pushByte(45u8); sb.pushU64((0i64 - cur).truncU64()) }
+          else { sb.pushU64(cur.truncU64()) }
+          choices.push(sb.intoString())
+          cur = cur - step
+          guard = guard + 1u64
         }
       }
     }
   }
-  if (choices.len == 0u64) {
-    results.push(pattern.share())
-    return results
+  if (!isRange) {
+    val segs = segment(inner, 44u8) // ','
+    for (k in 0u64 until segs.len) {
+      choices.push(segs[k].share())
+    }
   }
-  val expandedSuffixes = braceExpandOne(suffix, fuel - 1u64)
+  val expandedSuffixes = braceExpandOne(suffix, fuel - 1u64)?
   for (ci in 0u64 until choices.len) {
-    val expandedChoice = braceExpandOne(choices[ci], fuel - 1u64)
+    val expandedChoice = braceExpandOne(choices[ci], fuel - 1u64)?
     for (ei in 0u64 until expandedChoice.len) {
       for (si in 0u64 until expandedSuffixes.len) {
         var sb = strBuf()
@@ -1172,10 +1171,22 @@ private fun braceExpandOne(pattern: &String, fuel: U64): Buf<String> decreases (
       }
     }
   }
-  results
+  Ok(results)
 }
 
-fun braceExpand(pattern: &String): Buf<String> = braceExpandOne(pattern, 8u64)
+fun braceExpandChecked(pattern: &String): Result<Buf<String>, String> = braceExpandOne(pattern, 8u64)
+
+fun braceExpand(pattern: &String): Buf<String> {
+  val res = braceExpandOne(pattern, 8u64)
+  when (res) {
+    is Ok -> res.value.share()
+    is Err -> {
+      var fallback = Buf<String>()
+      fallback.push(pattern.share())
+      fallback
+    }
+  }
+}
 
 // Fast pipe-delimited membership check (avoids giant boolean OR chains in C codegen).
 fun inWordList(s: &String, pipeList: &String): Bool {
