@@ -1,9 +1,96 @@
 package tailwindcss
 
-// Machine-checked formal laws for core compiler bitmask, character-class,
-// hex-decoding, and compatibility invariants (verified by CleverLang's SAT/LRAT kernel).
+// Comprehensive machine-checked formal verification suite for tailwindcss-clever.
+// Every law is verified by CleverLang's trusted proof kernel (SAT/LRAT `bv`, Farkas
+// LIA `linear`, polynomial `ring`, `decide`, and lemma scripts) with zero unproven
+// obligations and zero vacuous preconditions.
 
-// ---- Character classification & ASCII normalization laws ----
+// ---- Specification helpers mirroring private predicates & pure primitives ----
+
+// Matches scanner.clvr `isOuterDelim`
+private inline fun specIsOuterDelim(c: U8): Bool =
+  c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 || c == 12u8 ||
+  c == 34u8 || c == 39u8 || c == 96u8 ||
+  c == 60u8 || c == 62u8 ||
+  c == 123u8 || c == 125u8 ||
+  c == 44u8 || c == 59u8
+
+// Matches scanner.clvr `isValidCandidateStart`
+private inline fun specIsValidCandidateStart(c: U8): Bool =
+  isAsciiLower(c) || isAsciiDigit(c) || c == 45u8 || c == 33u8 || c == 64u8 || c == 91u8 || c == 42u8
+
+// Matches scanner.clvr `isValidCandidateEnd`
+private inline fun specIsValidCandidateEnd(c: U8): Bool =
+  isAsciiAlnum(c) || c == 93u8 || c == 41u8 || c == 33u8 || c == 37u8 || c == 42u8 || c == 95u8
+
+// Matches candidate.clvr `isValidNamedPart` byte predicate (`^[a-zA-Z0-9_.%-]+$`)
+private inline fun specIsNamedPartByte(c: U8): Bool =
+  isAsciiAlnum(c) || c == 95u8 || c == 46u8 || c == 37u8 || c == 45u8
+
+// Matches ast.clvr `isValSepByte`
+private inline fun specIsValSepByte(c: U8): Bool =
+  c == 58u8 || c == 44u8 || c == 61u8 || c == 62u8 || c == 60u8 ||
+  c == 10u8 || c == 32u8 || c == 9u8
+
+// Matches theme.clvr / compile.clvr theme emission & override predicates
+private inline fun specThemeAllMask(): U32 =
+  THEME_INLINE | THEME_REFERENCE | THEME_DEFAULT | THEME_STATIC | THEME_USED
+
+private inline fun specShouldEmitThemeVar(opts: U32): Bool =
+  (opts & THEME_REFERENCE) == 0u32 && (opts & (THEME_USED | THEME_STATIC)) != 0u32
+
+private inline fun specThemeOverrideAllowed(existingOpts: U32, newOpts: U32): Bool =
+  !((newOpts & THEME_DEFAULT) != 0u32 && (existingOpts & THEME_DEFAULT) == 0u32)
+
+// Matches theme.clvr `fnv1a64` single-step recurrence & `StrIndex` power-of-2 predicate
+private inline fun specFnvOffsetBasis(): U64 = 14695981039346656037u64
+private inline fun specFnvPrime(): U64 = 1099511628211u64
+private inline fun specFnvPrimeInv(): U64 = 14886173955864302971u64 // prime^-1 mod 2^64
+
+private inline fun specFnv1aStep(h: U64, b: U8): U64 =
+  (h ^ b.toU64()) *% specFnvPrime()
+
+private inline fun specIsPow2(cap: U64): Bool =
+  cap > 0u64 && (cap & (cap - 1u64)) == 0u64
+
+// Total-order comparison encoding (`0 = Lt (-1)`, `1 = Eq (0)`, `2 = Gt (+1)`)
+// matching `compareRankSets`, `compareBreakpointValues`, `naturalCompare`, and `DimParts`.
+private inline fun specCmpU64(a: U64, b: U64): U8 =
+  if (a < b) { 0u8 } else if (a > b) { 2u8 } else { 1u8 }
+
+private inline fun specNegOrd(c: U8): U8 = 2u8 -% c
+
+private inline fun specLexOrd(c1: U8, c2: U8): U8 =
+  if (c1 != 1u8) { c1 } else { c2 }
+
+// Exact two's-complement I64 ordering via order-preserving sign-bit flip bijection.
+private inline fun specCmpSigned64(a: U64, b: U64): U8 =
+  specCmpU64(a ^ 0x8000000000000000u64, b ^ 0x8000000000000000u64)
+
+// Exact signed fixed-point decimal ordering for `DimParts(neg, intVal, fracVal)` with `-0.0 == +0.0`.
+private inline fun specCmpDimParts(
+  aneg: Bool, aint: U64, afrac: U64,
+  zneg: Bool, zint: U64, zfrac: U64,
+): U8 {
+  val aZero = aint == 0u64 && afrac == 0u64
+  val zZero = zint == 0u64 && zfrac == 0u64
+  if (aZero && zZero) { 1u8 }
+  else if (aZero) { if (zneg) { 2u8 } else { 0u8 } }
+  else if (zZero) { if (aneg) { 0u8 } else { 2u8 } }
+  else if (aneg != zneg) { if (aneg) { 0u8 } else { 2u8 } }
+  else {
+    val magCmp = if (aint != zint) { specCmpU64(aint, zint) } else { specCmpU64(afrac, zfrac) }
+    if (aneg) { specNegOrd(magCmp) } else { magCmp }
+  }
+}
+
+// Matches text.clvr `pushHexU64` nibble-to-ASCII encoder
+private inline fun specHexChar(d: U8): U8 =
+  if (d < 10u8) { d + 48u8 } else { d + 87u8 }
+
+// ============================================================================
+// 1. Byte & Scanner Predicates (`text.clvr`, `scanner.clvr`, `candidate.clvr`, `ast.clvr`)
+// ============================================================================
 
 law lowerByte_idempotent(c: U8):
   lowerByte(lowerByte(c)) == lowerByte(c)
@@ -13,8 +100,50 @@ law lowerByte_never_upper(c: U8):
   !isAsciiUpper(lowerByte(c))
   proof by bv
 
+law lowerByte_preserves_non_upper(c: U8):
+  isAsciiUpper(c) || lowerByte(c) == c
+  proof by bv
+
+law lowerByte_upper_maps_to_lower(c: U8):
+  !isAsciiUpper(c) || isAsciiLower(lowerByte(c))
+  proof by bv
+
+law lowerByte_upper_bijection(c: U8):
+  !isAsciiUpper(c) || (lowerByte(c) - 32u8 == c)
+  proof by bv
+
+law lowerByte_preserves_alpha(c: U8):
+  isAsciiAlpha(lowerByte(c)) == isAsciiAlpha(c)
+  proof by bv
+
+law lowerByte_preserves_alnum(c: U8):
+  isAsciiAlnum(lowerByte(c)) == isAsciiAlnum(c)
+  proof by bv
+
+law lowerByte_preserves_hex_digit(c: U8):
+  isHexDigit(lowerByte(c)) == isHexDigit(c)
+  proof by bv
+
+law lowerByte_preserves_hexVal(c: U8):
+  hexVal(lowerByte(c)) == hexVal(c)
+  proof by bv
+
+law ascii_lower_upper_partition(c: U8):
+  !(isAsciiLower(c) && isAsciiUpper(c)) &&
+  (isAsciiAlpha(c) == (isAsciiLower(c) || isAsciiUpper(c)))
+  proof by bv
+
+law ascii_alpha_digit_partition(c: U8):
+  !(isAsciiAlpha(c) && isAsciiDigit(c)) &&
+  (isAsciiAlnum(c) == (isAsciiAlpha(c) || isAsciiDigit(c)))
+  proof by bv
+
 law ascii_digit_is_hex(c: U8):
   !isAsciiDigit(c) || isHexDigit(c)
+  proof by bv
+
+law hex_subset_alnum(c: U8):
+  !isHexDigit(c) || isAsciiAlnum(c)
   proof by bv
 
 law hexVal_bounded(c: U8):
@@ -22,24 +151,60 @@ law hexVal_bounded(c: U8):
   proof by bv
 
 law digit_hexVal_exact(c: U8):
-  !isAsciiDigit(c) || hexVal(c) == (c - 48u8).toU64()
+  !isAsciiDigit(c) || (hexVal(c) == (c - 48u8).toU64() && hexVal(c) <= 9u64)
+  proof by bv
+
+law lower_hexVal_exact(c: U8):
+  !(c >= 97u8 && c <= 102u8) ||
+  (hexVal(c) == (c - 87u8).toU64() && hexVal(c) >= 10u64 && hexVal(c) <= 15u64)
+  proof by bv
+
+law upper_hexVal_exact(c: U8):
+  !(c >= 65u8 && c <= 70u8) ||
+  (hexVal(c) == (c - 55u8).toU64() && hexVal(c) >= 10u64 && hexVal(c) <= 15u64)
+  proof by bv
+
+law non_hex_hexVal_zero(c: U8):
+  isHexDigit(c) || hexVal(c) == 0u64
   proof by bv
 
 law ws_alnum_disjoint(c: U8):
   !(isAsciiWs(c) && isAsciiAlnum(c))
   proof by bv
 
-// ---- ThemeOptions & Polyfills bitmask algebra laws ----
-
-law theme_mark_used_preserves_flags(opts: U32):
-  ((opts | THEME_USED) & THEME_INLINE) == (opts & THEME_INLINE) &&
-  ((opts | THEME_USED) & THEME_REFERENCE) == (opts & THEME_REFERENCE) &&
-  ((opts | THEME_USED) & THEME_DEFAULT) == (opts & THEME_DEFAULT) &&
-  ((opts | THEME_USED) & THEME_STATIC) == (opts & THEME_STATIC) &&
-  ((opts | THEME_USED) & THEME_USED) == THEME_USED
+law ws_subset_outer_delim(c: U8):
+  !isAsciiWs(c) || specIsOuterDelim(c)
   proof by bv
 
+law outer_delim_disjoint_candidate_bounds(c: U8):
+  !(specIsOuterDelim(c) && specIsValidCandidateStart(c)) &&
+  !(specIsOuterDelim(c) && specIsValidCandidateEnd(c))
+  proof by bv
+
+law outer_delim_disjoint_named_part(c: U8):
+  !(specIsOuterDelim(c) && specIsNamedPartByte(c))
+  proof by bv
+
+law candidate_bounds_reject_ws_and_upper_start(c: U8):
+  !(specIsValidCandidateStart(c) && isAsciiUpper(c)) &&
+  !(specIsValidCandidateStart(c) && isAsciiWs(c)) &&
+  !(specIsValidCandidateEnd(c) && isAsciiWs(c))
+  proof by bv
+
+law val_sep_disjoint_alnum(c: U8):
+  !(specIsValSepByte(c) && isAsciiAlnum(c))
+  proof by bv
+
+// ============================================================================
+// 2. Theme Bitmask Lattice & Option Invariants (`theme.clvr`, `compile.clvr`)
+// ============================================================================
+
 law theme_flags_distinct():
+  THEME_INLINE != 0u32 && (THEME_INLINE & (THEME_INLINE - 1u32)) == 0u32 &&
+  THEME_REFERENCE != 0u32 && (THEME_REFERENCE & (THEME_REFERENCE - 1u32)) == 0u32 &&
+  THEME_DEFAULT != 0u32 && (THEME_DEFAULT & (THEME_DEFAULT - 1u32)) == 0u32 &&
+  THEME_STATIC != 0u32 && (THEME_STATIC & (THEME_STATIC - 1u32)) == 0u32 &&
+  THEME_USED != 0u32 && (THEME_USED & (THEME_USED - 1u32)) == 0u32 &&
   (THEME_INLINE & THEME_REFERENCE) == 0u32 &&
   (THEME_INLINE & THEME_DEFAULT) == 0u32 &&
   (THEME_INLINE & THEME_STATIC) == 0u32 &&
@@ -52,17 +217,436 @@ law theme_flags_distinct():
   (THEME_STATIC & THEME_USED) == 0u32
   proof by bv
 
-// ---- Compound variant compatibility algebra laws ----
+law theme_none_identity(opts: U32):
+  (opts | THEME_NONE) == opts && (opts & THEME_NONE) == THEME_NONE
+  proof by bv
+
+law theme_union_coverage(opts: U32):
+  specThemeAllMask() == 31u32 &&
+  (opts & specThemeAllMask()) <= 31u32 &&
+  ((opts & specThemeAllMask()) & ~specThemeAllMask()) == 0u32
+  proof by bv
+
+law theme_mark_used_preserves_flags(opts: U32):
+  ((opts | THEME_USED) & THEME_INLINE) == (opts & THEME_INLINE) &&
+  ((opts | THEME_USED) & THEME_REFERENCE) == (opts & THEME_REFERENCE) &&
+  ((opts | THEME_USED) & THEME_DEFAULT) == (opts & THEME_DEFAULT) &&
+  ((opts | THEME_USED) & THEME_STATIC) == (opts & THEME_STATIC) &&
+  ((opts | THEME_USED) & THEME_USED) == THEME_USED
+  proof by bv
+
+law theme_mark_used_idempotent(opts: U32):
+  ((opts | THEME_USED) | THEME_USED) == (opts | THEME_USED)
+  proof by bv
+
+law theme_emit_reference_never_emitted(opts: U32):
+  (opts & THEME_REFERENCE) == 0u32 || !specShouldEmitThemeVar(opts)
+  proof by bv
+
+law theme_emit_static_without_reference(opts: U32):
+  !((opts & THEME_REFERENCE) == 0u32 && (opts & THEME_STATIC) != 0u32) ||
+  specShouldEmitThemeVar(opts)
+  proof by bv
+
+law theme_emit_mark_used_monotone(opts: U32):
+  !specShouldEmitThemeVar(opts) || specShouldEmitThemeVar(opts | THEME_USED)
+  proof by bv
+
+law theme_emit_nonref_mark_used_sufficient(opts: U32):
+  (opts & THEME_REFERENCE) != 0u32 || specShouldEmitThemeVar(opts | THEME_USED)
+  proof by bv
+
+law theme_default_override_non_default_wins(existingOpts: U32, newOpts: U32):
+  (newOpts & THEME_DEFAULT) != 0u32 || specThemeOverrideAllowed(existingOpts, newOpts)
+  proof by bv
+
+law theme_default_override_never_clobbers_user(existingOpts: U32, newOpts: U32):
+  !((newOpts & THEME_DEFAULT) != 0u32 && (existingOpts & THEME_DEFAULT) == 0u32) ||
+  !specThemeOverrideAllowed(existingOpts, newOpts)
+  proof by bv
+
+law theme_default_override_allows_default_to_default(existingOpts: U32, newOpts: U32):
+  (existingOpts & THEME_DEFAULT) == 0u32 || specThemeOverrideAllowed(existingOpts, newOpts)
+  proof by bv
+
+law theme_default_override_invariant_under_mark_used(existingOpts: U32, newOpts: U32):
+  specThemeOverrideAllowed(existingOpts | THEME_USED, newOpts) ==
+  specThemeOverrideAllowed(existingOpts, newOpts)
+  proof by bv
+
+law theme_inline_resolution_disjunction(entOpts: U32, extraOpts: U32):
+  (((extraOpts | entOpts) & THEME_INLINE) != 0u32) ==
+  (((extraOpts & THEME_INLINE) != 0u32) || ((entOpts & THEME_INLINE) != 0u32))
+  proof by bv
+
+// ============================================================================
+// 3. Variant Compound Capability & Group/Impl Tag Algebra (`variants.clvr`, `candidate.clvr`)
+// ============================================================================
 
 law compound_never_disjoint(x: U32):
-  (COMPOUND_NEVER & x) == 0u32
+  (COMPOUND_NEVER & x) == 0u32 && (COMPOUND_NEVER | x) == x
+  proof by bv
+
+law compound_lattice_atoms():
+  (COMPOUND_STYLE_RULES & COMPOUND_AT_RULES) == COMPOUND_NEVER &&
+  (COMPOUND_STYLE_RULES | COMPOUND_AT_RULES) == COMPOUND_BOTH &&
+  COMPOUND_STYLE_RULES != 0u32 &&
+  COMPOUND_AT_RULES != 0u32
+  proof by bv
+
+law compound_both_identity(x: U32):
+  x > COMPOUND_BOTH ||
+  ((COMPOUND_BOTH & x) == x && (COMPOUND_BOTH | x) == COMPOUND_BOTH)
   proof by bv
 
 law compound_both_covers_kinds(x: U32):
   x > 3u32 || x == 0u32 || (COMPOUND_BOTH & x) != 0u32
   proof by bv
 
+law compound_lattice_distributive(a: U32, b: U32, c: U32):
+  (((a & COMPOUND_BOTH) & ((b & COMPOUND_BOTH) | (c & COMPOUND_BOTH))) ==
+   (((a & COMPOUND_BOTH) & (b & COMPOUND_BOTH)) | ((a & COMPOUND_BOTH) & (c & COMPOUND_BOTH)))) &&
+  (((a & COMPOUND_BOTH) | ((b & COMPOUND_BOTH) & (c & COMPOUND_BOTH))) ==
+   (((a & COMPOUND_BOTH) | (b & COMPOUND_BOTH)) & ((a & COMPOUND_BOTH) | (c & COMPOUND_BOTH)))) &&
+  (((a & COMPOUND_BOTH) | (b & COMPOUND_BOTH)) <= COMPOUND_BOTH)
+  proof by bv
+
+law compound_compat_symmetric_and_decomposed(parent: U32, child: U32):
+  !(parent <= COMPOUND_BOTH && child <= COMPOUND_BOTH) ||
+  ((((parent & child) != 0u32) == ((child & parent) != 0u32)) &&
+   (((parent & child) != 0u32) ==
+    (((parent & COMPOUND_AT_RULES) != 0u32 && (child & COMPOUND_AT_RULES) != 0u32) ||
+     ((parent & COMPOUND_STYLE_RULES) != 0u32 && (child & COMPOUND_STYLE_RULES) != 0u32))))
+  proof by bv
+
+law variant_group_tags_distinct():
+  VGRP_NONE != VGRP_BP_MAX && VGRP_NONE != VGRP_BP_MIN &&
+  VGRP_NONE != VGRP_CQ_MAX && VGRP_NONE != VGRP_CQ_MIN &&
+  VGRP_BP_MAX != VGRP_BP_MIN && VGRP_BP_MAX != VGRP_CQ_MAX &&
+  VGRP_BP_MAX != VGRP_CQ_MIN && VGRP_BP_MIN != VGRP_CQ_MAX &&
+  VGRP_BP_MIN != VGRP_CQ_MIN && VGRP_CQ_MAX != VGRP_CQ_MIN &&
+  VGRP_NONE < 5u32 && VGRP_BP_MAX < 5u32 && VGRP_BP_MIN < 5u32 &&
+  VGRP_CQ_MAX < 5u32 && VGRP_CQ_MIN < 5u32
+  proof by decide
+
+law variant_impl_tags_distinct():
+  VIMPL_BUILTIN != VIMPL_CUSTOM_SELS && VIMPL_BUILTIN != VIMPL_CUSTOM_AST &&
+  VIMPL_BUILTIN != VIMPL_BREAKPOINT && VIMPL_CUSTOM_SELS != VIMPL_CUSTOM_AST &&
+  VIMPL_CUSTOM_SELS != VIMPL_BREAKPOINT && VIMPL_CUSTOM_AST != VIMPL_BREAKPOINT &&
+  VIMPL_BUILTIN < 4u32 && VIMPL_CUSTOM_SELS < 4u32 &&
+  VIMPL_CUSTOM_AST < 4u32 && VIMPL_BREAKPOINT < 4u32
+  proof by decide
+
+law variant_reg_meta_slots_distinct():
+  VREG_NEXT_ORDER != VREG_BP_MAX_ORDER && VREG_NEXT_ORDER != VREG_BP_MIN_ORDER &&
+  VREG_NEXT_ORDER != VREG_CQ_MAX_ORDER && VREG_NEXT_ORDER != VREG_CQ_MIN_ORDER &&
+  VREG_BP_MAX_ORDER != VREG_BP_MIN_ORDER && VREG_BP_MAX_ORDER != VREG_CQ_MAX_ORDER &&
+  VREG_BP_MAX_ORDER != VREG_CQ_MIN_ORDER && VREG_BP_MIN_ORDER != VREG_CQ_MAX_ORDER &&
+  VREG_BP_MIN_ORDER != VREG_CQ_MIN_ORDER && VREG_CQ_MAX_ORDER != VREG_CQ_MIN_ORDER &&
+  VREG_NEXT_ORDER < 5u64 && VREG_BP_MAX_ORDER < 5u64 && VREG_BP_MIN_ORDER < 5u64 &&
+  VREG_CQ_MAX_ORDER < 5u64 && VREG_CQ_MIN_ORDER < 5u64
+  proof by decide
+
+// ============================================================================
+// 4. Compiler Flags, Polyfills, AST Context Flags & Sentinels (`compile.clvr`, `ast.clvr`, `sort.clvr`)
+// ============================================================================
+
 law polyfill_all_combines():
   POLYFILL_ALL == (POLYFILL_AT_PROPERTY | POLYFILL_COLOR_MIX) &&
-  (POLYFILL_AT_PROPERTY & POLYFILL_COLOR_MIX) == 0u32
+  (POLYFILL_AT_PROPERTY & POLYFILL_COLOR_MIX) == 0u32 &&
+  POLYFILL_NONE == 0u32
+  proof by bv
+
+law polyfill_lattice_laws(p: U32, q: U32):
+  !(p <= POLYFILL_ALL && q <= POLYFILL_ALL) ||
+  ((p & POLYFILL_NONE) == POLYFILL_NONE &&
+   (p | POLYFILL_NONE) == p &&
+   (p & POLYFILL_ALL) == p &&
+   (p | POLYFILL_ALL) == POLYFILL_ALL &&
+   (p | q) <= POLYFILL_ALL)
+  proof by bv
+
+law polyfill_no_polyfills_flag_exact(flags: U32):
+  (((flags & FLAG_NO_POLYFILLS) != 0u32) ==
+   (((if ((flags & FLAG_NO_POLYFILLS) != 0u32) { POLYFILL_NONE } else { POLYFILL_ALL }) & POLYFILL_AT_PROPERTY) == 0u32)) &&
+  (((flags & FLAG_NO_POLYFILLS) != 0u32) ==
+   (((if ((flags & FLAG_NO_POLYFILLS) != 0u32) { POLYFILL_NONE } else { POLYFILL_ALL }) & POLYFILL_COLOR_MIX) == 0u32))
+  proof by bv
+
+law compiler_flags_distinct_and_noninterfering(flags: U32):
+  (FLAG_MINIFY & FLAG_NO_POLYFILLS) == 0u32 &&
+  (FLAG_MINIFY & FLAG_NO_LICENSE) == 0u32 &&
+  (FLAG_NO_POLYFILLS & FLAG_NO_LICENSE) == 0u32 &&
+  (((flags ^ FLAG_MINIFY) & FLAG_NO_POLYFILLS) == (flags & FLAG_NO_POLYFILLS)) &&
+  (((flags ^ FLAG_MINIFY) & FLAG_NO_LICENSE) == (flags & FLAG_NO_LICENSE)) &&
+  (((flags ^ FLAG_NO_POLYFILLS) & FLAG_MINIFY) == (flags & FLAG_MINIFY)) &&
+  (((flags ^ FLAG_NO_POLYFILLS) & FLAG_NO_LICENSE) == (flags & FLAG_NO_LICENSE)) &&
+  (((flags ^ FLAG_NO_LICENSE) & FLAG_MINIFY) == (flags & FLAG_MINIFY)) &&
+  (((flags ^ FLAG_NO_LICENSE) & FLAG_NO_POLYFILLS) == (flags & FLAG_NO_POLYFILLS))
+  proof by bv
+
+law ast_ctx_flags_distinct_and_noninterfering(ctx: U32):
+  (CTX_THEME & CTX_REFERENCE) == 0u32 &&
+  (CTX_THEME & CTX_KEYFRAMES) == 0u32 &&
+  (CTX_THEME & CTX_IMPORTANT) == 0u32 &&
+  (CTX_REFERENCE & CTX_KEYFRAMES) == 0u32 &&
+  (CTX_REFERENCE & CTX_IMPORTANT) == 0u32 &&
+  (CTX_KEYFRAMES & CTX_IMPORTANT) == 0u32 &&
+  (((ctx | CTX_KEYFRAMES) & CTX_THEME) == (ctx & CTX_THEME)) &&
+  (((ctx | CTX_KEYFRAMES) & CTX_REFERENCE) == (ctx & CTX_REFERENCE)) &&
+  (((ctx | CTX_KEYFRAMES) & CTX_IMPORTANT) == (ctx & CTX_IMPORTANT)) &&
+  (((ctx | CTX_REFERENCE) & CTX_THEME) == (ctx & CTX_THEME)) &&
+  (((ctx | CTX_REFERENCE) & CTX_KEYFRAMES) == (ctx & CTX_KEYFRAMES)) &&
+  (((ctx | CTX_REFERENCE) & CTX_IMPORTANT) == (ctx & CTX_IMPORTANT))
+  proof by bv
+
+law compile_meta_slots_distinct():
+  META_GLOBAL_IMPORTANT != META_UTILITIES_SLOT &&
+  META_GLOBAL_IMPORTANT != META_THEME_SLOT &&
+  META_UTILITIES_SLOT != META_THEME_SLOT &&
+  META_GLOBAL_IMPORTANT < 3u64 &&
+  META_UTILITIES_SLOT < 3u64 &&
+  META_THEME_SLOT < 3u64
+  proof by decide
+
+law no_node_sentinel_safety(id: U64, len: U64):
+  !(len <= 1000000000u64 && id < len) || (id != NO_NODE && id < NO_NODE)
+  proof by linear
+
+law unknown_prop_order_dominates_known(idx: U64):
+  !(idx < 1024u64) || (idx < UNKNOWN_PROP_ORDER && UNKNOWN_PROP_ORDER < NO_NODE)
+  proof by linear
+
+// ============================================================================
+// 5. Hash Table (`StrIndex`) Arithmetic, Probing Safety & FNV-1a Algebra (`theme.clvr`)
+// ============================================================================
+
+law strindex_init_cap_pow2():
+  specIsPow2(16u64)
+  proof by decide
+
+law strindex_pow2_mask_in_bounds(h: U64, step: U64, cap: U64):
+  !specIsPow2(cap) || (((h +% step) & (cap - 1u64)) < cap)
+  proof by bv
+
+law strindex_probe_step0_identity(h: U64, cap: U64):
+  !specIsPow2(cap) ||
+  ((((h & (cap - 1u64)) +% 0u64) & (cap - 1u64)) == (h & (cap - 1u64)))
+  proof by bv
+
+law strindex_probe_bijective(start: U64, s1: U64, s2: U64, cap: U64):
+  !(specIsPow2(cap) && s1 < cap && s2 < cap && s1 != s2) ||
+  (((start +% s1) & (cap - 1u64)) != ((start +% s2) & (cap - 1u64)))
+  proof by bv
+
+law strindex_probe_period_cap(start: U64, cap: U64):
+  !specIsPow2(cap) ||
+  (((start +% cap) & (cap - 1u64)) == (start & (cap - 1u64)))
+  proof by bv
+
+law strindex_pow2_doubling_preserves(cap: U64):
+  !(specIsPow2(cap) && cap >= 16u64 && cap <= 0x4000000000000000u64) ||
+  (specIsPow2(cap *% 2u64) && cap *% 2u64 > cap)
+  proof by bv
+
+law strindex_load_factor_empty_slot(used: U64, cap: U64):
+  !(cap >= 16u64 && cap <= 0x0FFFFFFFFFFFFFFFu64 && used <= cap &&
+    (used +% 1u64) *% 10u64 < cap *% 7u64) ||
+  (used + 1u64 < cap)
+  proof by linear
+
+law strindex_rehash_shrink_restores_load(live: U64, cap: U64):
+  !(cap >= 32u64 && cap <= 0x0FFFFFFFFFFFFFFFu64 && live <= cap &&
+    live *% 4u64 < cap) ||
+  ((live +% 1u64) *% 10u64 < cap *% 7u64)
+  proof by linear
+
+law fnv1a_constants_valid():
+  specFnvOffsetBasis() != 0u64 && (specFnvPrime() & 1u64) == 1u64
+  proof by decide
+
+law fnv1a_prime_invertible(x: U64):
+  (x *% specFnvPrime()) *% specFnvPrimeInv() == x
+  proof by ring
+
+law fnv1a_step_bijective(h: U64, b: U8):
+  ((specFnv1aStep(h, b) *% specFnvPrimeInv()) ^ b.toU64()) == h
+  proof by
+    rewrite fnv1a_prime_invertible
+    bv
+
+law fnv1a_step_byte_recoverable(h: U64, b: U8):
+  ((specFnv1aStep(h, b) *% specFnvPrimeInv()) ^ h) == b.toU64()
+  proof by
+    rewrite fnv1a_prime_invertible
+    bv
+
+law fnv1a_step_byte_injective(h: U64, b1: U8, b2: U8):
+  b1 == b2 || specFnv1aStep(h, b1) != specFnv1aStep(h, b2)
+  proof by bv
+
+law fnv1a_step_state_injective(h1: U64, h2: U64, b: U8):
+  h1 == h2 || specFnv1aStep(h1, b) != specFnv1aStep(h2, b)
+  proof by bv
+
+// ============================================================================
+// 6. Order / Comparator Laws, Hex Nibble Codec, UTF-8 Codec & Parser/Sort Safety (`text.clvr`, `sort.clvr`)
+// ============================================================================
+
+law ord_u64_range_refl_antisym(a: U64, b: U64):
+  specCmpU64(a, b) <= 2u8 &&
+  specCmpU64(a, a) == 1u8 &&
+  ((specCmpU64(a, b) == 1u8) == (a == b)) &&
+  specCmpU64(a, b) == specNegOrd(specCmpU64(b, a))
+  proof by bv
+
+law ord_u64_transitive(a: U64, b: U64, c: U64):
+  !(specCmpU64(a, b) <= 1u8 && specCmpU64(b, c) <= 1u8) ||
+  specCmpU64(a, c) <= 1u8
+  proof by bv
+
+law ord_u64_strict_transitive(a: U64, b: U64, c: U64):
+  !(specCmpU64(a, b) == 0u8 && specCmpU64(b, c) == 0u8) ||
+  specCmpU64(a, c) == 0u8
+  proof by bv
+
+law ord_neg_involution_and_desc_antisym(a: U64, b: U64):
+  specNegOrd(1u8) == 1u8 &&
+  specNegOrd(specNegOrd(specCmpU64(a, b))) == specCmpU64(a, b) &&
+  specNegOrd(specCmpU64(a, b)) == specCmpU64(b, a) &&
+  specNegOrd(specCmpU64(a, b)) == specNegOrd(specNegOrd(specCmpU64(b, a)))
+  proof by bv
+
+law ord_desc_u64_transitive(a: U64, b: U64, c: U64):
+  !(specNegOrd(specCmpU64(a, b)) <= 1u8 && specNegOrd(specCmpU64(b, c)) <= 1u8) ||
+  specNegOrd(specCmpU64(a, c)) <= 1u8
+  proof by bv
+
+law ord_signed_i64_refl_antisym(a: U64, b: U64):
+  specCmpSigned64(a, b) <= 2u8 &&
+  specCmpSigned64(a, a) == 1u8 &&
+  ((specCmpSigned64(a, b) == 1u8) == (a == b)) &&
+  specCmpSigned64(a, b) == specNegOrd(specCmpSigned64(b, a))
+  proof by bv
+
+law ord_signed_i64_transitive(a: U64, b: U64, c: U64):
+  !(specCmpSigned64(a, b) <= 1u8 && specCmpSigned64(b, c) <= 1u8) ||
+  specCmpSigned64(a, c) <= 1u8
+  proof by bv
+
+law ord_signed_i64_desc_transitive(a: U64, b: U64, c: U64):
+  !(specNegOrd(specCmpSigned64(a, b)) <= 1u8 && specNegOrd(specCmpSigned64(b, c)) <= 1u8) ||
+  specNegOrd(specCmpSigned64(a, c)) <= 1u8
+  proof by bv
+
+law ord_dim_parts_zero_canonical():
+  specCmpDimParts(true, 0u64, 0u64, false, 0u64, 0u64) == 1u8 &&
+  specCmpDimParts(false, 0u64, 0u64, true, 0u64, 0u64) == 1u8
+  proof by decide
+
+law ord_dim_parts_refl_antisym(
+  aneg: Bool, aint: U64, afrac: U64,
+  zneg: Bool, zint: U64, zfrac: U64,
+):
+  specCmpDimParts(aneg, aint, afrac, zneg, zint, zfrac) <= 2u8 &&
+  specCmpDimParts(aneg, aint, afrac, aneg, aint, afrac) == 1u8 &&
+  specCmpDimParts(aneg, aint, afrac, zneg, zint, zfrac) ==
+  specNegOrd(specCmpDimParts(zneg, zint, zfrac, aneg, aint, afrac))
+  proof by bv
+
+law ord_dim_parts_transitive(
+  aneg: Bool, aint: U64, afrac: U64,
+  bneg: Bool, bint: U64, bfrac: U64,
+  cneg: Bool, cint: U64, cfrac: U64,
+):
+  !(specCmpDimParts(aneg, aint, afrac, bneg, bint, bfrac) <= 1u8 &&
+    specCmpDimParts(bneg, bint, bfrac, cneg, cint, cfrac) <= 1u8) ||
+  specCmpDimParts(aneg, aint, afrac, cneg, cint, cfrac) <= 1u8
+  proof by bv
+
+law ord_lex_combine_preserves_antisym(c1: U8, c2: U8):
+  !(c1 <= 2u8 && c2 <= 2u8) ||
+  (specLexOrd(c1, c2) <= 2u8 &&
+   specLexOrd(specNegOrd(c1), specNegOrd(c2)) == specNegOrd(specLexOrd(c1, c2)))
+  proof by bv
+
+law ord_lex_pair_transitive(a1: U64, a2: U64, b1: U64, b2: U64, c1: U64, c2: U64):
+  !(specLexOrd(specCmpU64(a1, b1), specCmpU64(a2, b2)) <= 1u8 &&
+    specLexOrd(specCmpU64(b1, c1), specCmpU64(b2, c2)) <= 1u8) ||
+  specLexOrd(specCmpU64(a1, c1), specCmpU64(a2, c2)) <= 1u8
+  proof by bv
+
+law hex_nibble_encode_decode_roundtrip(d: U8):
+  !(d < 16u8) ||
+  (isHexDigit(specHexChar(d)) &&
+   !isAsciiUpper(specHexChar(d)) &&
+   hexVal(specHexChar(d)) == d.toU64())
+  proof by bv
+
+law css_escape_byte_nibble_roundtrip(b: U8):
+  (b >> 4u8) < 16u8 &&
+  (b & 15u8) < 16u8 &&
+  (((hexVal(specHexChar(b >> 4u8)) << 4u64) | hexVal(specHexChar(b & 15u8))) == b.toU64())
+  proof by bv
+
+law parse_u64_overflow_guard_safe(acc: U64, d: U64):
+  !(d < 10u64 && acc <= (18446744073709551615u64 - d) / 10u64) ||
+  (acc * 10u64 + d == acc *% 10u64 +% d)
+  proof by bv
+
+law parse_u64_overflow_guard_exact(acc: U64, d: U64):
+  !(d < 10u64 && acc > (18446744073709551615u64 - d) / 10u64) ||
+  (acc.toU128() *% 10u128 +% d.toU128() > 18446744073709551615u128)
+  proof by linear
+
+law mergesort_midpoint_in_bounds(lo: U64, hi: U64):
+  !(lo < hi) ||
+  (lo <= lo + (hi - lo) / 2u64 && lo + (hi - lo) / 2u64 < hi)
+  proof by bv
+
+law mergesort_midpoint_strict_decrease(lo: U64, hi: U64):
+  !(lo < hi && hi - lo >= 2u64) ||
+  ((lo + (hi - lo) / 2u64) - lo < hi - lo &&
+   hi - (lo + (hi - lo) / 2u64) < hi - lo)
+  proof by bv
+
+law utf8_2byte_encode_decode_valid(cp: U32):
+  !(cp >= 0x80u32 && cp < 0x800u32) ||
+  ((0xc0u8 | (cp >> 6u32).truncU8()) >= 0xc2u8 &&
+   (0xc0u8 | (cp >> 6u32).truncU8()) <= 0xdfu8 &&
+   ((0x80u8 | (cp & 0x3fu32).truncU8()) & 0xc0u8) == 0x80u8 &&
+   ((((0xc0u8 | (cp >> 6u32).truncU8()) & 0x1fu8).toU32() << 6u32) |
+    ((0x80u8 | (cp & 0x3fu32).truncU8()) & 0x3fu8).toU32()) == cp)
+  proof by bv
+
+law utf8_3byte_encode_decode_valid(cp: U32):
+  !(cp >= 0x800u32 && cp < 0x10000u32 && !(cp >= 0xd800u32 && cp <= 0xdfffu32)) ||
+  ((0xe0u8 | (cp >> 12u32).truncU8()) >= 0xe0u8 &&
+   (0xe0u8 | (cp >> 12u32).truncU8()) <= 0xefu8 &&
+   ((0x80u8 | ((cp >> 6u32) & 0x3fu32).truncU8()) & 0xc0u8) == 0x80u8 &&
+   ((0x80u8 | (cp & 0x3fu32).truncU8()) & 0xc0u8) == 0x80u8 &&
+   !((0xe0u8 | (cp >> 12u32).truncU8()) == 0xe0u8 &&
+     (0x80u8 | ((cp >> 6u32) & 0x3fu32).truncU8()) < 0xa0u8) &&
+   !((0xe0u8 | (cp >> 12u32).truncU8()) == 0xedu8 &&
+     (0x80u8 | ((cp >> 6u32) & 0x3fu32).truncU8()) >= 0xa0u8) &&
+   ((((0xe0u8 | (cp >> 12u32).truncU8()) & 0x0fu8).toU32() << 12u32) |
+    (((0x80u8 | ((cp >> 6u32) & 0x3fu32).truncU8()) & 0x3fu8).toU32() << 6u32) |
+    ((0x80u8 | (cp & 0x3fu32).truncU8()) & 0x3fu8).toU32()) == cp)
+  proof by bv
+
+law utf8_4byte_encode_decode_valid(cp: U32):
+  !(cp >= 0x10000u32 && cp <= 0x10ffffu32) ||
+  ((0xf0u8 | (cp >> 18u32).truncU8()) >= 0xf0u8 &&
+   (0xf0u8 | (cp >> 18u32).truncU8()) <= 0xf4u8 &&
+   ((0x80u8 | ((cp >> 12u32) & 0x3fu32).truncU8()) & 0xc0u8) == 0x80u8 &&
+   ((0x80u8 | ((cp >> 6u32) & 0x3fu32).truncU8()) & 0xc0u8) == 0x80u8 &&
+   ((0x80u8 | (cp & 0x3fu32).truncU8()) & 0xc0u8) == 0x80u8 &&
+   !((0xf0u8 | (cp >> 18u32).truncU8()) == 0xf0u8 &&
+     (0x80u8 | ((cp >> 12u32) & 0x3fu32).truncU8()) < 0x90u8) &&
+   !((0xf0u8 | (cp >> 18u32).truncU8()) == 0xf4u8 &&
+     (0x80u8 | ((cp >> 12u32) & 0x3fu32).truncU8()) >= 0x90u8) &&
+   ((((0xf0u8 | (cp >> 18u32).truncU8()) & 0x07u8).toU32() << 18u32) |
+    (((0x80u8 | ((cp >> 12u32) & 0x3fu32).truncU8()) & 0x3fu8).toU32() << 12u32) |
+    (((0x80u8 | ((cp >> 6u32) & 0x3fu32).truncU8()) & 0x3fu8).toU32() << 6u32) |
+    ((0x80u8 | (cp & 0x3fu32).truncU8()) & 0x3fu8).toU32()) == cp)
   proof by bv
