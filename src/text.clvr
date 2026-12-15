@@ -1,0 +1,1185 @@
+package tailwindcss
+
+// Core string, byte, math-formatting, CSS escaping, segmentation, brace expansion,
+// and natural/dimension comparison primitives for the Tailwind CSS v4 compiler.
+
+// ---- Byte predicates ----
+
+inline fun isAsciiWs(c: U8): Bool = c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 || c == 12u8
+
+inline fun isAsciiDigit(c: U8): Bool = c >= 48u8 && c <= 57u8
+
+inline fun isAsciiLower(c: U8): Bool = c >= 97u8 && c <= 122u8
+
+inline fun isAsciiUpper(c: U8): Bool = c >= 65u8 && c <= 90u8
+
+inline fun isAsciiAlpha(c: U8): Bool = isAsciiLower(c) || isAsciiUpper(c)
+
+inline fun isAsciiAlnum(c: U8): Bool = isAsciiAlpha(c) || isAsciiDigit(c)
+
+inline fun isHexDigit(c: U8): Bool =
+  isAsciiDigit(c) || (c >= 97u8 && c <= 102u8) || (c >= 65u8 && c <= 70u8)
+
+inline fun hexVal(c: U8): U64 =
+  if (c >= 48u8 && c <= 57u8) { (c - 48u8).toU64() }
+  else if (c >= 97u8 && c <= 102u8) { (c - 87u8).toU64() }
+  else if (c >= 65u8 && c <= 70u8) { (c - 55u8).toU64() }
+  else { 0u64 }
+
+inline fun lowerByte(c: U8): U8 = if (c >= 65u8 && c <= 90u8) { c + 32u8 } else { c }
+
+// ---- Growable UTF-8 string builder ----
+
+data StrBuf(val bytes: Bytes)
+
+fun strBuf(): StrBuf = StrBuf(Bytes())
+
+fun strBufCap(cap: U64): StrBuf = StrBuf(Bytes.withCapacity(cap))
+
+fun StrBuf.len(&this): U64 = this.bytes.len
+
+fun StrBuf.isEmpty(&this): Bool = this.bytes.len == 0u64
+
+fun StrBuf.pushByte(&mut this, b: U8) {
+  this.bytes.push(b)
+}
+
+fun StrBuf.pushStr(&mut this, s: &String) {
+  if (s.len > 0u64) {
+    this.bytes.append(s.utf8)
+  }
+}
+
+fun StrBuf.pushSlice(&mut this, s: &String, from: U64, to: U64) {
+  val end = if (to <= s.len) { to } else { s.len }
+  if (from < end) {
+    val b = s.utf8
+    this.bytes.append(b.sub(from, end - from))
+  }
+}
+
+fun StrBuf.pushBytesSlice(&mut this, b: &Bytes, from: U64, to: U64) {
+  val end = if (to <= b.len) { to } else { b.len }
+  if (from < end) {
+    this.bytes.append(b.sub(from, end - from))
+  }
+}
+
+fun StrBuf.pushRepeat(&mut this, s: &String, n: U64) {
+  for (i in 0u64 until n) {
+    this.pushStr(s)
+  }
+}
+
+fun StrBuf.pushU64(&mut this, v: U64) {
+  if (v == 0u64) {
+    this.bytes.push(48u8)
+    return
+  }
+  var digits = Bytes()
+  var x = v
+  while (x > 0u64) decreases (x) {
+    digits.push(((x % 10u64) + 48u64).truncU8())
+    x = x / 10u64
+  }
+  var k = digits.len
+  while (k > 0u64) decreases (k) {
+    k = k - 1u64
+    this.bytes.push(digits[k])
+  }
+}
+
+fun StrBuf.pushHexU64(&mut this, v: U64) {
+  if (v == 0u64) {
+    this.bytes.push(48u8)
+    return
+  }
+  var digits = Bytes()
+  var x = v
+  while (x > 0u64) decreases (x) {
+    val d = (x & 15u64).truncU8()
+    digits.push(if (d < 10u8) { d + 48u8 } else { d + 87u8 })
+    x = x >> 4u64
+  }
+  var k = digits.len
+  while (k > 0u64) decreases (k) {
+    k = k - 1u64
+    this.bytes.push(digits[k])
+  }
+}
+
+fun StrBuf.pushUtf8Char(&mut this, cp: U32) {
+  if (cp < 0x80u32) {
+    this.bytes.push(cp.truncU8())
+  } else if (cp < 0x800u32) {
+    this.bytes.push(0xc0u8 | (cp >> 6u32).truncU8())
+    this.bytes.push(0x80u8 | (cp & 0x3fu32).truncU8())
+  } else if (cp < 0x10000u32) {
+    if (cp >= 0xd800u32 && cp <= 0xdfffu32) {
+      this.bytes.push(0xefu8)
+      this.bytes.push(0xbfu8)
+      this.bytes.push(0xbdu8)
+    } else {
+      this.bytes.push(0xe0u8 | (cp >> 12u32).truncU8())
+      this.bytes.push(0x80u8 | ((cp >> 6u32) & 0x3fu32).truncU8())
+      this.bytes.push(0x80u8 | (cp & 0x3fu32).truncU8())
+    }
+  } else if (cp <= 0x10ffffu32) {
+    this.bytes.push(0xf0u8 | (cp >> 18u32).truncU8())
+    this.bytes.push(0x80u8 | ((cp >> 12u32) & 0x3fu32).truncU8())
+    this.bytes.push(0x80u8 | ((cp >> 6u32) & 0x3fu32).truncU8())
+    this.bytes.push(0x80u8 | (cp & 0x3fu32).truncU8())
+  } else {
+    this.bytes.push(0xefu8)
+    this.bytes.push(0xbfu8)
+    this.bytes.push(0xbdu8)
+  }
+}
+
+fun StrBuf.build(&this): String {
+  val copy = this.bytes.share()
+  String.fromUtf8(copy) ?: ""
+}
+
+fun StrBuf.intoString(this): String {
+  String.fromUtf8(this.bytes.share()) ?: ""
+}
+
+fun bytesToStringLossy(b: &Bytes): String {
+  val direct = String.fromUtf8(b.sub(0u64, b.len).toBuf())
+  if (direct != null) { return direct }
+  var out = Bytes.withCapacity(b.len)
+  var i = 0u64
+  while (i < b.len) decreases (b.len - i) {
+    val c = b[i]
+    if (c < 0x80u8) {
+      out.push(c)
+      i = i + 1u64
+    } else if (c >= 0xc2u8 && c <= 0xdfu8 && i + 1u64 < b.len && (b[i + 1u64] & 0xc0u8) == 0x80u8) {
+      out.push(c)
+      out.push(b[i + 1u64])
+      i = i + 2u64
+    } else if (c >= 0xe0u8 && c <= 0xefu8 && i + 2u64 < b.len &&
+               (b[i + 1u64] & 0xc0u8) == 0x80u8 && (b[i + 2u64] & 0xc0u8) == 0x80u8 &&
+               !(c == 0xe0u8 && b[i + 1u64] < 0xa0u8) &&
+               !(c == 0xedu8 && b[i + 1u64] >= 0xa0u8)) {
+      out.push(c)
+      out.push(b[i + 1u64])
+      out.push(b[i + 2u64])
+      i = i + 3u64
+    } else if (c >= 0xf0u8 && c <= 0xf4u8 && i + 3u64 < b.len &&
+               (b[i + 1u64] & 0xc0u8) == 0x80u8 && (b[i + 2u64] & 0xc0u8) == 0x80u8 &&
+               (b[i + 3u64] & 0xc0u8) == 0x80u8 &&
+               !(c == 0xf0u8 && b[i + 1u64] < 0x90u8) &&
+               !(c == 0xf4u8 && b[i + 1u64] >= 0x90u8)) {
+      out.push(c)
+      out.push(b[i + 1u64])
+      out.push(b[i + 2u64])
+      out.push(b[i + 3u64])
+      i = i + 4u64
+    } else {
+      out.push(0xefu8)
+      out.push(0xbfu8)
+      out.push(0xbdu8)
+      i = i + 1u64
+    }
+  }
+  String.fromUtf8(out) ?: ""
+}
+
+// ---- String inspection & slicing ----
+
+fun strByte(s: &String, i: U64): U8 {
+  val b = s.utf8
+  b[i]
+}
+
+fun strSlice(s: &String, from: U64, to: U64): String {
+  val end = if (to <= s.len) { to } else { s.len }
+  if (from >= end) { return "" }
+  val b = s.utf8
+  val sub = b.sub(from, end - from).toBuf()
+  String.fromUtf8(sub) ?: ""
+}
+
+fun strStartsWith(s: &String, pfx: &String): Bool {
+  if (pfx.len > s.len) { return false }
+  val sb = s.utf8
+  val pb = pfx.utf8
+  for (i in 0u64 until pb.len) {
+    if (sb[i] != pb[i]) { return false }
+  }
+  true
+}
+
+fun strEndsWith(s: &String, sfx: &String): Bool {
+  if (sfx.len > s.len) { return false }
+  val off = s.len - sfx.len
+  val sb = s.utf8
+  val pb = sfx.utf8
+  for (i in 0u64 until pb.len) {
+    if (sb[off + i] != pb[i]) { return false }
+  }
+  true
+}
+
+fun strFindByte(s: &String, ch: U8, from: U64): U64? {
+  val b = s.utf8
+  var i = from
+  while (i < b.len) decreases (b.len - i) {
+    if (b[i] == ch) { return i }
+    i = i + 1u64
+  }
+  null
+}
+
+fun strRfindByte(s: &String, ch: U8, before: U64): U64? {
+  val b = s.utf8
+  var i = if (before <= b.len) { before } else { b.len }
+  while (i > 0u64) decreases (i) {
+    i = i - 1u64
+    if (b[i] == ch) { return i }
+  }
+  null
+}
+
+fun strFind(s: &String, needle: &String, from: U64): U64? {
+  if (needle.len == 0u64) {
+    return if (from <= s.len) { from } else { null }
+  }
+  if (needle.len > s.len || from > s.len - needle.len) { return null }
+  val sb = s.utf8
+  val nb = needle.utf8
+  val limit = sb.len - nb.len + 1u64
+  val first = nb[0]
+  var i = from
+  while (i < limit) decreases (limit - i) {
+    if (sb[i] == first) {
+      var ok = true
+      var j = 1u64
+      while (j < nb.len) decreases (nb.len - j) {
+        if (sb[i + j] != nb[j]) {
+          ok = false
+          break
+        }
+        j = j + 1u64
+      }
+      if (ok) { return i }
+    }
+    i = i + 1u64
+  }
+  null
+}
+
+fun strContains(s: &String, needle: &String): Bool = strFind(s, needle, 0u64) != null
+
+fun strContainsByte(s: &String, ch: U8): Bool = strFindByte(s, ch, 0u64) != null
+
+fun strTrim(s: &String): String {
+  val b = s.utf8
+  var lo = 0u64
+  while (lo < b.len && isAsciiWs(b[lo])) decreases (b.len - lo) {
+    lo = lo + 1u64
+  }
+  var hi = b.len
+  while (hi > lo && isAsciiWs(b[hi - 1u64])) decreases (hi - lo) {
+    hi = hi - 1u64
+  }
+  strSlice(s, lo, hi)
+}
+
+fun strTrimStart(s: &String): String {
+  val b = s.utf8
+  var lo = 0u64
+  while (lo < b.len && isAsciiWs(b[lo])) decreases (b.len - lo) {
+    lo = lo + 1u64
+  }
+  strSlice(s, lo, b.len)
+}
+
+fun strTrimEnd(s: &String): String {
+  val b = s.utf8
+  var hi = b.len
+  while (hi > 0u64 && isAsciiWs(b[hi - 1u64])) decreases (hi) {
+    hi = hi - 1u64
+  }
+  strSlice(s, 0u64, hi)
+}
+
+fun strToLowerAscii(s: &String): String {
+  val b = s.utf8
+  var out = Bytes.withCapacity(b.len)
+  for (i in 0u64 until b.len) {
+    out.push(lowerByte(b[i]))
+  }
+  String.fromUtf8(out) ?: ""
+}
+
+fun strReplaceAll(s: &String, from: &String, to: &String): String {
+  if (from.len == 0u64 || s.len < from.len) { return s.share() }
+  var out = strBufCap(s.len)
+  var pos = 0u64
+  while (pos <= s.len) decreases (s.len + 1u64 - pos) {
+    val found = strFind(s, from, pos)
+    if (found == null) {
+      out.pushSlice(s, pos, s.len)
+      break
+    }
+    out.pushSlice(s, pos, found)
+    out.pushStr(to)
+    pos = found + from.len
+  }
+  out.intoString()
+}
+
+fun strReplaceFirst(s: &String, from: &String, to: &String): String {
+  if (from.len == 0u64) { return s.share() }
+  val found = strFind(s, from, 0u64) ?: return s.share()
+  var out = strBufCap(s.len + to.len)
+  out.pushSlice(s, 0u64, found)
+  out.pushStr(to)
+  out.pushSlice(s, found + from.len, s.len)
+  out.intoString()
+}
+
+fun strJoin(parts: &Buf<String>, sep: &String): String {
+  var out = strBuf()
+  for (i in 0u64 until parts.len) {
+    if (i > 0u64) { out.pushStr(sep) }
+    out.pushStr(parts[i])
+  }
+  out.intoString()
+}
+
+fun strSplitWs(s: &String): Buf<String> {
+  var out = Buf<String>()
+  val b = s.utf8
+  var i = 0u64
+  while (i < b.len) decreases (b.len - i) {
+    while (i < b.len && isAsciiWs(b[i])) decreases (b.len - i) {
+      i = i + 1u64
+    }
+    val start = i
+    while (i < b.len && !isAsciiWs(b[i])) decreases (b.len - i) {
+      i = i + 1u64
+    }
+    if (i > start) {
+      out.push(strSlice(s, start, i))
+    }
+  }
+  out
+}
+
+fun strSplitByte(s: &String, sep: U8): Buf<String> {
+  var out = Buf<String>()
+  val b = s.utf8
+  var start = 0u64
+  for (i in 0u64 until b.len) {
+    if (b[i] == sep) {
+      out.push(strSlice(s, start, i))
+      start = i + 1u64
+    }
+  }
+  out.push(strSlice(s, start, b.len))
+  out
+}
+
+fun u64ToStr(v: U64): String {
+  var sb = strBuf()
+  sb.pushU64(v)
+  sb.intoString()
+}
+
+fun parseU64Dec(s: &String): U64? {
+  if (s.len == 0u64) { return null }
+  val b = s.utf8
+  var acc = 0u64
+  for (i in 0u64 until b.len) {
+    val c = b[i]
+    if (!isAsciiDigit(c)) { return null }
+    val d = (c - 48u8).toU64()
+    if (acc > (18446744073709551615u64 - d) / 10u64) { return null }
+    acc = acc * 10u64 + d
+  }
+  acc
+}
+
+// ---- Top-level segment splitter (Tailwind `segment(input, sep)`) ----
+// Splits on `sep` only when outside quotes, escapes, and balanced (), [], {}.
+
+fun segment(input: &String, sep: U8): Buf<String> {
+  var parts = Buf<String>()
+  val b = input.utf8
+  val n = b.len
+  var stack = Bytes()
+  var lastPos = 0u64
+  var i = 0u64
+  while (i < n) decreases (n - i) {
+    val c = b[i]
+    if (c == sep && stack.len == 0u64) {
+      parts.push(strSlice(input, lastPos, i))
+      lastPos = i + 1u64
+      i = i + 1u64
+    } else if (c == 92u8) { // '\'
+      i = if (i + 2u64 <= n) { i + 2u64 } else { n }
+    } else if (c == 39u8 || c == 34u8) { // '\'' or '"'
+      val q = c
+      i = i + 1u64
+      while (i < n) decreases (n - i) {
+        val qc = b[i]
+        if (qc == 92u8) {
+          i = if (i + 2u64 <= n) { i + 2u64 } else { n }
+        } else if (qc == q) {
+          i = i + 1u64
+          break
+        } else {
+          i = i + 1u64
+        }
+      }
+    } else if (c == 40u8) { // '('
+      stack.push(41u8)
+      i = i + 1u64
+    } else if (c == 91u8) { // '['
+      stack.push(93u8)
+      i = i + 1u64
+    } else if (c == 123u8) { // '{'
+      stack.push(125u8)
+      i = i + 1u64
+    } else if (c == 41u8 || c == 93u8 || c == 125u8) {
+      if (stack.len > 0u64 && stack[stack.len - 1u64] == c) {
+        val _ = stack.pop()
+      }
+      i = i + 1u64
+    } else {
+      i = i + 1u64
+    }
+  }
+  parts.push(strSlice(input, lastPos, n))
+  parts
+}
+
+// ---- CSS.escape & CSS unescape (Tailwind `ye` and `Se`) ----
+
+fun cssEscape(input: &String): String {
+  val b = input.utf8
+  val n = b.len
+  if (n == 0u64) { return "" }
+  val first = b[0]
+  if (n == 1u64 && first == 45u8) { return "\\-" }
+  var out = strBufCap(n + 8u64)
+  for (i in 0u64 until n) {
+    val c = b[i]
+    if (c == 0u8) {
+      out.pushUtf8Char(0xfffdu32)
+    } else if ((c >= 1u8 && c <= 31u8) || c == 127u8 ||
+               (i == 0u64 && isAsciiDigit(c)) ||
+               (i == 1u64 && isAsciiDigit(c) && first == 45u8)) {
+      out.pushByte(92u8)
+      out.pushHexU64(c.toU64())
+      out.pushByte(32u8)
+    } else if (c >= 128u8 || c == 45u8 || c == 95u8 || isAsciiAlnum(c)) {
+      out.pushByte(c)
+    } else {
+      out.pushByte(92u8)
+      out.pushByte(c)
+    }
+  }
+  out.intoString()
+}
+
+fun cssUnescape(input: &String): String {
+  val b = input.utf8
+  val n = b.len
+  var out = strBufCap(n)
+  var i = 0u64
+  while (i < n) decreases (n - i) {
+    val c = b[i]
+    if (c == 92u8 && i + 1u64 < n) {
+      val next = b[i + 1u64]
+      if (isHexDigit(next)) {
+        var cp = 0u64
+        var j = i + 1u64
+        var count = 0u64
+        while (j < n && count < 6u64 && isHexDigit(b[j])) decreases (6u64 - count) {
+          cp = (cp << 4u64) | hexVal(b[j])
+          j = j + 1u64
+          count = count + 1u64
+        }
+        // optional trailing single whitespace after hex escape
+        if (j < n && isAsciiWs(b[j])) {
+          if (b[j] == 13u8 && j + 1u64 < n && b[j + 1u64] == 10u8) {
+            j = j + 2u64
+          } else {
+            j = j + 1u64
+          }
+        }
+        if (cp == 0u64 || cp > 0x10ffffu64) {
+          out.pushUtf8Char(0xfffdu32)
+        } else {
+          out.pushUtf8Char(cp.truncU32())
+        }
+        i = j
+      } else {
+        out.pushByte(next)
+        i = i + 2u64
+      }
+    } else {
+      out.pushByte(c)
+      i = i + 1u64
+    }
+  }
+  out.intoString()
+}
+
+// ---- Number & multiplier validators (Tailwind `u`, `pe`, `ge`, `ue`) ----
+
+// Canonical non-negative integer: "0", "1", "42" (no leading zeros like "01", no sign)
+fun isNonNegInt(s: &String): Bool {
+  val b = s.utf8
+  if (b.len == 0u64) { return false }
+  if (b.len > 1u64 && b[0] == 48u8) { return false }
+  for (i in 0u64 until b.len) {
+    if (!isAsciiDigit(b[i])) { return false }
+  }
+  true
+}
+
+// Canonical positive integer (> 0)
+fun isPosInt(s: &String): Bool {
+  if (!isNonNegInt(s)) { return false }
+  val b = s.utf8
+  !(b.len == 1u64 && b[0] == 48u8)
+}
+
+// Canonical non-negative quarter-step number (n >= 0 && n % 0.25 == 0):
+// e.g. "0", "0.25", "0.5", "0.75", "1", "1.5", "12", "3.25", "99.75"
+// Rejects leading zeros ("00", "01"), trailing zeros ("1.0", "1.50"), leading dot (".5").
+fun isQuarterStep(s: &String): Bool {
+  val b = s.utf8
+  if (b.len == 0u64) { return false }
+  val dot = strFindByte(s, 46u8, 0u64)
+  if (dot == null) {
+    return isNonNegInt(s)
+  }
+  val intPart = strSlice(s, 0u64, dot)
+  val fracPart = strSlice(s, dot + 1u64, b.len)
+  if (!isNonNegInt(intPart)) { return false }
+  fracPart == "25" || fracPart == "5" || fracPart == "75"
+}
+
+// Strict CSS number syntax: [+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?
+fun isCssNumber(s: &String): Bool {
+  val b = s.utf8
+  val n = b.len
+  if (n == 0u64) { return false }
+  var i = 0u64
+  if (b[i] == 43u8 || b[i] == 45u8) {
+    i = i + 1u64
+    if (i >= n) { return false }
+  }
+  var hasDigits = false
+  while (i < n && isAsciiDigit(b[i])) decreases (n - i) {
+    hasDigits = true
+    i = i + 1u64
+  }
+  if (i < n && b[i] == 46u8) {
+    i = i + 1u64
+    while (i < n && isAsciiDigit(b[i])) decreases (n - i) {
+      hasDigits = true
+      i = i + 1u64
+    }
+  }
+  if (!hasDigits) { return false }
+  if (i < n && (b[i] == 101u8 || b[i] == 69u8)) { // 'e' or 'E'
+    i = i + 1u64
+    if (i < n && (b[i] == 43u8 || b[i] == 45u8)) { i = i + 1u64 }
+    var expDigits = false
+    while (i < n && isAsciiDigit(b[i])) decreases (n - i) {
+      expDigits = true
+      i = i + 1u64
+    }
+    if (!expDigits) { return false }
+  }
+  i == n
+}
+
+// Parse a decimal number into fixed-point hundredths or parse integer prefix for dimension sorting.
+data DimParts(val valid: Bool, val neg: Bool, val intVal: U64, val fracVal: U64, val unit: String)
+
+fun parseDimension(s: &String): DimParts {
+  val b = s.utf8
+  val n = b.len
+  if (n == 0u64) { return DimParts(false, false, 0u64, 0u64, "") }
+  var i = 0u64
+  var neg = false
+  if (b[i] == 45u8) {
+    neg = true
+    i = i + 1u64
+  } else if (b[i] == 43u8) {
+    i = i + 1u64
+  }
+  var intVal = 0u64
+  var hasDigits = false
+  while (i < n && isAsciiDigit(b[i])) decreases (n - i) {
+    hasDigits = true
+    val d = (b[i] - 48u8).toU64()
+    if (intVal < 1000000000000u64) {
+      intVal = intVal * 10u64 + d
+    }
+    i = i + 1u64
+  }
+  var fracVal = 0u64
+  var fracScale = 100000u64
+  if (i < n && b[i] == 46u8) {
+    i = i + 1u64
+    while (i < n && isAsciiDigit(b[i])) decreases (n - i) {
+      hasDigits = true
+      val d = (b[i] - 48u8).toU64()
+      if (fracScale >= 10u64) {
+        fracScale = fracScale / 10u64
+        fracVal = fracVal + d * fracScale
+      }
+      i = i + 1u64
+    }
+  }
+  if (!hasDigits) { return DimParts(false, false, 0u64, 0u64, "") }
+  val unitStart = i
+  if (i < n && b[i] == 37u8) {
+    i = i + 1u64
+  } else {
+    while (i < n && isAsciiAlpha(b[i])) decreases (n - i) {
+      i = i + 1u64
+    }
+  }
+  if (i != n) { return DimParts(false, false, 0u64, 0u64, "") }
+  DimParts(true, neg, intVal, fracVal, strSlice(s, unitStart, n))
+}
+
+// Parse JS-style leading integer for Tailwind `Ve` breakpoint sorting (`parseInt`).
+private fun parseLeadingInt(s: &String): (Bool, I64) {
+  val b = s.utf8
+  val n = b.len
+  var i = 0u64
+  while (i < n && isAsciiWs(b[i])) decreases (n - i) { i = i + 1u64 }
+  if (i >= n) { return (false, 0i64) }
+  var neg = false
+  if (b[i] == 45u8) { neg = true; i = i + 1u64 }
+  else if (b[i] == 43u8) { i = i + 1u64 }
+  var acc = 0u64
+  var any = false
+  while (i < n && isAsciiDigit(b[i])) decreases (n - i) {
+    any = true
+    val d = (b[i] - 48u8).toU64()
+    if (acc < 1000000000000000u64) { acc = acc * 10u64 + d }
+    i = i + 1u64
+  }
+  if (!any) { return (false, 0i64) }
+  val signed = acc.truncI64()
+  (true, if (neg) { 0i64 - signed } else { signed })
+}
+
+private fun stripDigitsAndDots(s: &String): String {
+  val b = s.utf8
+  var out = strBufCap(b.len)
+  for (i in 0u64 until b.len) {
+    val c = b[i]
+    if (!isAsciiDigit(c) && c != 46u8) {
+      out.pushByte(c)
+    }
+  }
+  out.intoString()
+}
+
+// Tailwind `Ve(a, z, direction)`: compares breakpoint / container query values.
+// Returns -1, 0, or 1. `desc = false` for asc, `true` for desc.
+fun compareBreakpointValues(a: &String, z: &String, desc: Bool): I32 {
+  if (a == z) { return 0i32 }
+  val aParen = strFindByte(a, 40u8, 0u64)
+  val zParen = strFindByte(z, 40u8, 0u64)
+  val aUnit = if (aParen == null) { stripDigitsAndDots(a) } else { strSlice(a, 0u64, aParen) }
+  val zUnit = if (zParen == null) { stripDigitsAndDots(z) } else { strSlice(z, 0u64, zParen) }
+  if (aUnit != zUnit) {
+    return if (aUnit < zUnit) { -1i32 } else { 1i32 }
+  }
+  val (aOk, aInt) = parseLeadingInt(a)
+  val (zOk, zInt) = parseLeadingInt(z)
+  if (aOk && zOk && aInt != zInt) {
+    if (desc) {
+      return if (zInt < aInt) { -1i32 } else { 1i32 }
+    } else {
+      return if (aInt < zInt) { -1i32 } else { 1i32 }
+    }
+  }
+  if (a < z) { -1i32 } else { 1i32 }
+}
+
+// Natural numeric-aware string comparator (Tailwind `pt(a, z)`).
+fun naturalCompare(a: &String, z: &String): I32 {
+  val ab = a.utf8
+  val zb = z.utf8
+  val al = ab.len
+  val zl = zb.len
+  var i = 0u64
+  var j = 0u64
+  while (i < al && j < zl) decreases (al + zl - i - j) {
+    val ca = ab[i]
+    val cz = zb[j]
+    if (isAsciiDigit(ca) && isAsciiDigit(cz)) {
+      var na = 0u64
+      while (i < al && isAsciiDigit(ab[i])) decreases (al - i) {
+        if (na < 1000000000000000u64) { na = na * 10u64 + (ab[i] - 48u8).toU64() }
+        i = i + 1u64
+      }
+      var nz = 0u64
+      while (j < zl && isAsciiDigit(zb[j])) decreases (zl - j) {
+        if (nz < 1000000000000000u64) { nz = nz * 10u64 + (zb[j] - 48u8).toU64() }
+        j = j + 1u64
+      }
+      if (na != nz) {
+        return if (na < nz) { -1i32 } else { 1i32 }
+      }
+    } else if (ca != cz) {
+      return if (ca < cz) { -1i32 } else { 1i32 }
+    } else {
+      i = i + 1u64
+      j = j + 1u64
+    }
+  }
+  if (i < al) { 1i32 }
+  else if (j < zl) { -1i32 }
+  else if (al != zl) { if (al < zl) { -1i32 } else { 1i32 } }
+  else { 0i32 }
+}
+
+// ---- Math function whitespace normalization (Tailwind `addWhitespaceAroundMathOperators`) ----
+
+fun isMathFunctionName(name: &String): Bool {
+  val lc = strToLowerAscii(name)
+  lc == "calc" || lc == "min" || lc == "max" || lc == "clamp" ||
+  lc == "mod" || lc == "rem" || lc == "sin" || lc == "cos" ||
+  lc == "tan" || lc == "asin" || lc == "acos" || lc == "atan" ||
+  lc == "atan2" || lc == "pow" || lc == "sqrt" || lc == "hypot" ||
+  lc == "log" || lc == "exp" || lc == "round"
+}
+
+fun hasMathFunction(input: &String): Bool {
+  if (!strContainsByte(input, 40u8)) { return false }
+  val b = input.utf8
+  val n = b.len
+  var i = 0u64
+  while (i < n) decreases (n - i) {
+    if (b[i] == 40u8 && i > 0u64) {
+      var start = i
+      while (start > 0u64 && (isAsciiAlnum(b[start - 1u64]) || b[start - 1u64] == 45u8)) decreases (start) {
+        start = start - 1u64
+      }
+      if (start < i) {
+        val name = strSlice(input, start, i)
+        if (isMathFunctionName(name)) { return true }
+      }
+    }
+    i = i + 1u64
+  }
+  false
+}
+
+private fun isMathOp(c: U8): Bool = c == 43u8 || c == 45u8 || c == 42u8 || c == 47u8
+
+fun addWhitespaceAroundMathOperators(input: &String): String {
+  if (!hasMathFunction(input)) { return input.share() }
+  val b = input.utf8
+  val n = b.len
+  var out = strBufCap(n + 16u64)
+  // Stack of booleans (0u8 / 1u8): whether each open '(' is inside a math function
+  var mathStack = Bytes()
+  var inMath = false
+  // Track the end of numeric/dimension tokens inside math expressions
+  var afterValue = false
+  var afterDim = false
+  var i = 0u64
+  while (i < n) decreases (n - i) {
+    val c = b[i]
+    if (c == 40u8) { // '('
+      // Inspect identifier immediately before '('
+      var start = i
+      while (start > 0u64 && (isAsciiAlnum(b[start - 1u64]) || b[start - 1u64] == 45u8)) decreases (start) {
+        start = start - 1u64
+      }
+      val fnName = strSlice(input, start, i)
+      val isMath = if (fnName.len > 0u64) { isMathFunctionName(fnName) } else { inMath }
+      mathStack.push(if (isMath) { 1u8 } else { 0u8 })
+      inMath = isMath
+      afterValue = false
+      afterDim = false
+      out.pushByte(c)
+      i = i + 1u64
+    } else if (c == 41u8) { // ')'
+      val _ = mathStack.pop()
+      inMath = mathStack.len > 0u64 && mathStack[mathStack.len - 1u64] == 1u8
+      afterValue = true
+      afterDim = false
+      out.pushByte(c)
+      i = i + 1u64
+    } else if (!inMath) {
+      out.pushByte(c)
+      i = i + 1u64
+    } else if (c == 44u8) { // ','
+      out.pushByte(44u8)
+      if (i + 1u64 < n && !isAsciiWs(b[i + 1u64])) {
+        out.pushByte(32u8)
+      }
+      afterValue = false
+      afterDim = false
+      i = i + 1u64
+    } else if (isAsciiWs(c)) {
+      if (out.len() > 0u64 && out.bytes[out.len() - 1u64] != 32u8 && out.bytes[out.len() - 1u64] != 40u8) {
+        out.pushByte(32u8)
+      }
+      afterDim = false
+      i = i + 1u64
+    } else if (isMathOp(c)) {
+      val prevOut = if (out.len() > 0u64) { out.bytes[out.len() - 1u64] } else { 0u8 }
+      val next = if (i + 1u64 < n) { b[i + 1u64] } else { 0u8 }
+      val prevRaw = if (i > 0u64) { b[i - 1u64] } else { 0u8 }
+      // Check scientific notation like 1e-5 or 1e+5
+      val isSci = (c == 43u8 || c == 45u8) && (prevRaw == 101u8 || prevRaw == 69u8) && isAsciiDigit(next)
+      // Check CSS custom property --foo or negative prefix after '(' or ',' or another operator
+      val isUnaryOrIdent =
+        (c == 45u8 || c == 43u8) &&
+        (prevOut == 0u8 || prevOut == 40u8 || prevOut == 44u8 || !afterValue) &&
+        !(prevOut == 32u8 && afterValue)
+      // Check hyphen inside identifier like var(--my-var) or foo-bar (never after a dimension like `100svh-120px`)
+      val isHyphenInIdent = !afterDim && c == 45u8 && (isAsciiAlpha(prevRaw) || prevRaw == 45u8 || prevRaw == 95u8) &&
+                            (isAsciiAlnum(next) || next == 45u8 || next == 95u8)
+      if (isSci || isHyphenInIdent || isUnaryOrIdent) {
+        out.pushByte(c)
+        if (c == 45u8 || c == 43u8) { afterValue = false }
+      } else {
+        // Binary operator: ensure single space before and after
+        if (prevOut != 32u8 && prevOut != 40u8) {
+          out.pushByte(32u8)
+        }
+        out.pushByte(c)
+        if (next != 0u8 && !isAsciiWs(next) && next != 41u8) {
+          out.pushByte(32u8)
+        }
+        afterValue = false
+      }
+      afterDim = false
+      i = i + 1u64
+    } else if (isAsciiDigit(c) || c == 46u8) {
+      // Consume number + optional unit (% or alpha)
+      out.pushByte(c)
+      i = i + 1u64
+      while (i < n && (isAsciiDigit(b[i]) || b[i] == 46u8)) decreases (n - i) {
+        out.pushByte(b[i])
+        i = i + 1u64
+      }
+      if (i < n && (b[i] == 101u8 || b[i] == 69u8) && i + 1u64 < n) {
+        val en = b[i + 1u64]
+        if (isAsciiDigit(en) || ((en == 43u8 || en == 45u8) && i + 2u64 < n && isAsciiDigit(b[i + 2u64]))) {
+          out.pushByte(b[i])
+          i = i + 1u64
+          if (b[i] == 43u8 || b[i] == 45u8) { out.pushByte(b[i]); i = i + 1u64 }
+          while (i < n && isAsciiDigit(b[i])) decreases (n - i) {
+            out.pushByte(b[i])
+            i = i + 1u64
+          }
+        }
+      }
+      if (i < n && b[i] == 37u8) {
+        out.pushByte(37u8)
+        i = i + 1u64
+      } else {
+        while (i < n && isAsciiAlpha(b[i])) decreases (n - i) {
+          out.pushByte(b[i])
+          i = i + 1u64
+        }
+      }
+      afterValue = true
+      afterDim = true
+    } else {
+      out.pushByte(c)
+      afterValue = isAsciiAlnum(c) || c == 95u8 || c == 37u8
+      afterDim = false
+      i = i + 1u64
+    }
+  }
+  out.intoString()
+}
+
+// ---- Arbitrary value codec (`ke`, `he`, `be`) ----
+
+// Rejects unbalanced (), [], }, or top-level ';'
+fun isValidArbitrary(s: &String): Bool {
+  val b = s.utf8
+  val n = b.len
+  var stack = Bytes()
+  var i = 0u64
+  while (i < n) decreases (n - i) {
+    val c = b[i]
+    if (c == 92u8) {
+      i = if (i + 2u64 <= n) { i + 2u64 } else { n }
+    } else if (c == 39u8 || c == 34u8) {
+      val q = c
+      i = i + 1u64
+      while (i < n) decreases (n - i) {
+        if (b[i] == 92u8) {
+          i = if (i + 2u64 <= n) { i + 2u64 } else { n }
+        } else if (b[i] == q) {
+          i = i + 1u64
+          break
+        } else {
+          i = i + 1u64
+        }
+      }
+    } else if (c == 40u8) {
+      stack.push(41u8)
+      i = i + 1u64
+    } else if (c == 91u8) {
+      stack.push(93u8)
+      i = i + 1u64
+    } else if (c == 41u8 || c == 93u8 || c == 125u8) {
+      if (stack.len == 0u64) { return false }
+      if (stack[stack.len - 1u64] == c) {
+        val _ = stack.pop()
+      }
+      i = i + 1u64
+    } else if (c == 59u8) {
+      if (stack.len == 0u64) { return false }
+      i = i + 1u64
+    } else {
+      i = i + 1u64
+    }
+  }
+  true
+}
+
+// Replace unescaped `_` with space (`\_` becomes `_`), respecting skipUrls/skipFirstArgOfVar.
+fun replaceUnderscores(s: &String, keepUnderscores: Bool): String {
+  val b = s.utf8
+  val n = b.len
+  var out = strBufCap(n)
+  var i = 0u64
+  while (i < n) decreases (n - i) {
+    val c = b[i]
+    if (c == 92u8 && i + 1u64 < n && b[i + 1u64] == 95u8) {
+      out.pushByte(95u8)
+      i = i + 2u64
+    } else if (c == 95u8 && !keepUnderscores) {
+      out.pushByte(32u8)
+      i = i + 1u64
+    } else {
+      out.pushByte(c)
+      i = i + 1u64
+    }
+  }
+  out.intoString()
+}
+
+// Full arbitrary value decoder (Tailwind `ke`): converts `_` -> ` ` except inside `url(...)`
+// and the first argument of `var(...)` / `theme(...)`, then normalizes math operator spacing.
+fun decodeArbitraryValue(s: &String): String {
+  if (!strContainsByte(s, 40u8)) {
+    return replaceUnderscores(s, false)
+  }
+  val b = s.utf8
+  val n = b.len
+  var out = strBufCap(n)
+  // mode stack: 0 = normal, 1 = inside url() (keep all _), 2 = inside var()/theme() first arg
+  var modeStack = Bytes()
+  var i = 0u64
+  while (i < n) decreases (n - i) {
+    val c = b[i]
+    val curMode = if (modeStack.len > 0u64) { modeStack[modeStack.len - 1u64] } else { 0u8 }
+    if (c == 39u8 || c == 34u8) {
+      val q = c
+      out.pushByte(c)
+      i = i + 1u64
+      while (i < n) decreases (n - i) {
+        val qc = b[i]
+        if (qc == 92u8 && i + 1u64 < n) {
+          if (b[i + 1u64] == 95u8) {
+            out.pushByte(95u8)
+          } else {
+            out.pushByte(qc)
+            out.pushByte(b[i + 1u64])
+          }
+          i = i + 2u64
+        } else if (qc == q) {
+          out.pushByte(qc)
+          i = i + 1u64
+          break
+        } else if (qc == 95u8 && curMode == 0u8) {
+          out.pushByte(32u8)
+          i = i + 1u64
+        } else {
+          out.pushByte(qc)
+          i = i + 1u64
+        }
+      }
+    } else if (c == 40u8) {
+      // Look at preceding function name in `out`
+      val olen = out.len()
+      var start = olen
+      while (start > 0u64 && (isAsciiAlnum(out.bytes[start - 1u64]) || out.bytes[start - 1u64] == 45u8)) decreases (start) {
+        start = start - 1u64
+      }
+      val fnBytes = out.bytes.sub(start, olen - start).toBuf()
+      val fnName = String.fromUtf8(fnBytes) ?: ""
+      val fnLower = strToLowerAscii(fnName)
+      val nextMode =
+        if (curMode == 1u8 || fnLower == "url") { 1u8 }
+        else if (fnLower == "var" || fnLower == "theme") { 2u8 }
+        else { 0u8 }
+      modeStack.push(nextMode)
+      out.pushByte(40u8)
+      i = i + 1u64
+    } else if (c == 41u8) {
+      val _ = modeStack.pop()
+      out.pushByte(41u8)
+      i = i + 1u64
+    } else if (c == 44u8) {
+      if (modeStack.len > 0u64 && modeStack[modeStack.len - 1u64] == 2u8) {
+        modeStack[modeStack.len - 1u64] = 0u8
+      }
+      out.pushByte(44u8)
+      i = i + 1u64
+    } else if (c == 92u8 && i + 1u64 < n && b[i + 1u64] == 95u8) {
+      out.pushByte(95u8)
+      i = i + 2u64
+    } else if (c == 95u8) {
+      if (curMode == 0u8) { out.pushByte(32u8) } else { out.pushByte(95u8) }
+      i = i + 1u64
+    } else {
+      out.pushByte(c)
+      i = i + 1u64
+    }
+  }
+  val decoded = out.intoString()
+  addWhitespaceAroundMathOperators(decoded)
+}
+
+// ---- Brace expansion for `@source inline(...)` (Tailwind `xt`) ----
+
+private fun parseSignedI64(s: &String): I64? {
+  if (s.len == 0u64) { return null }
+  val b = s.utf8
+  var neg = false
+  var start = 0u64
+  if (b[0] == 45u8) { neg = true; start = 1u64 }
+  else if (b[0] == 43u8) { start = 1u64 }
+  val mag = parseU64Dec(strSlice(s, start, b.len)) ?: return null
+  if (mag > 1000000u64) { return null }
+  val v = mag.truncI64()
+  if (neg) { 0i64 - v } else { v }
+}
+
+private fun braceExpandOne(pattern: &String, fuel: U64): Buf<String> decreases (fuel) {
+  var results = Buf<String>()
+  if (fuel == 0u64) {
+    results.push(pattern.share())
+    return results
+  }
+  val b = pattern.utf8
+  val n = b.len
+  // Find first balanced `{...}`
+  var openIdx: U64? = null
+  var closeIdx: U64? = null
+  var nest = 0u64
+  for (i in 0u64 until n) {
+    if (b[i] == 123u8) {
+      if (nest == 0u64) { openIdx = i }
+      nest = nest + 1u64
+    } else if (b[i] == 125u8) {
+      if (nest > 0u64) {
+        nest = nest - 1u64
+        if (nest == 0u64) {
+          closeIdx = i
+          break
+        }
+      }
+    }
+  }
+  val oIdx = openIdx
+  val cIdx = closeIdx
+  if (oIdx == null || cIdx == null) {
+    results.push(pattern.share())
+    return results
+  }
+  val prefix = strSlice(pattern, 0u64, oIdx)
+  val inner = strSlice(pattern, oIdx + 1u64, cIdx)
+  val suffix = strSlice(pattern, cIdx + 1u64, n)
+
+  var choices = Buf<String>()
+  val segs = segment(inner, 44u8) // ','
+  if (segs.len > 1u64) {
+    for (k in 0u64 until segs.len) {
+      choices.push(segs[k].share())
+    }
+  } else {
+    // Check numeric range `a..b` or `a..b..step`
+    val dotDot = strFind(inner, "..", 0u64)
+    if (dotDot != null) {
+      val s1 = strSlice(inner, 0u64, dotDot)
+      val rest = strSlice(inner, dotDot + 2u64, inner.len)
+      val dotDot2 = strFind(rest, "..", 0u64)
+      val s2 = if (dotDot2 != null) { strSlice(rest, 0u64, dotDot2) } else { rest.share() }
+      val s3 = if (dotDot2 != null) { strSlice(rest, dotDot2 + 2u64, rest.len) } else { "1" }
+      val a = parseSignedI64(s1)
+      val z = parseSignedI64(s2)
+      val st = parseSignedI64(s3)
+      if (a != null && z != null && st != null && st != 0i64) {
+        val step = if (st < 0i64) { 0i64 - st } else { st }
+        var cur = a
+        var guard = 0u64
+        if (a <= z) {
+          while (cur <= z && guard < 10000u64) decreases (10000u64 - guard) {
+            var sb = strBuf()
+            if (cur < 0i64) { sb.pushByte(45u8); sb.pushU64((0i64 - cur).truncU64()) }
+            else { sb.pushU64(cur.truncU64()) }
+            choices.push(sb.intoString())
+            cur = cur + step
+            guard = guard + 1u64
+          }
+        } else {
+          while (cur >= z && guard < 10000u64) decreases (10000u64 - guard) {
+            var sb = strBuf()
+            if (cur < 0i64) { sb.pushByte(45u8); sb.pushU64((0i64 - cur).truncU64()) }
+            else { sb.pushU64(cur.truncU64()) }
+            choices.push(sb.intoString())
+            cur = cur - step
+            guard = guard + 1u64
+          }
+        }
+      }
+    }
+  }
+  if (choices.len == 0u64) {
+    results.push(pattern.share())
+    return results
+  }
+  val expandedSuffixes = braceExpandOne(suffix, fuel - 1u64)
+  for (ci in 0u64 until choices.len) {
+    val expandedChoice = braceExpandOne(choices[ci], fuel - 1u64)
+    for (ei in 0u64 until expandedChoice.len) {
+      for (si in 0u64 until expandedSuffixes.len) {
+        var sb = strBuf()
+        sb.pushStr(prefix)
+        sb.pushStr(expandedChoice[ei])
+        sb.pushStr(expandedSuffixes[si])
+        results.push(sb.intoString())
+      }
+    }
+  }
+  results
+}
+
+fun braceExpand(pattern: &String): Buf<String> = braceExpandOne(pattern, 8u64)
+
+// Fast pipe-delimited membership check (avoids giant boolean OR chains in C codegen).
+fun inWordList(s: &String, pipeList: &String): Bool {
+  if (s.len == 0u64 || strContainsByte(s, 124u8)) { return false }
+  val needle = "|${s}|"
+  strContains(pipeList, needle)
+}

@@ -1,0 +1,988 @@
+package tailwindcss
+
+// Tailwind CSS v4.1.18 Theme engine, complete default theme tokens & keyframes,
+// and complete preflight stylesheet.
+
+// ---- ThemeOptions bitmask ----
+
+const THEME_NONE: U32 = 0u32
+const THEME_INLINE: U32 = 1u32
+const THEME_REFERENCE: U32 = 2u32
+const THEME_DEFAULT: U32 = 4u32
+const THEME_STATIC: U32 = 8u32
+const THEME_USED: U32 = 16u32
+
+// Fast FNV-1a 64-bit string hash using wrapping arithmetic
+fun fnv1a64(s: &String): U64 {
+  val b = s.utf8
+  var h = 14695981039346656037u64
+  for (i in 0u64 until b.len) {
+    h = (h ^ b[i].toU64()) *% 1099511628211u64
+  }
+  h
+}
+
+// Open-addressed String -> U64 hash table built solely from Buf/Bytes handles (sizeOf == 8 each),
+// safe to embed inside any data record with O(1) lookup and zero Map-layout hazards.
+data StrIndex(
+  val keys: Buf<String>,
+  val vals: Buf<U64>,
+  val states: Bytes,  // 0u8 = empty, 1u8 = occupied, 2u8 = tombstone
+  val meta: Buf<U64>, // [0] = live count, [1] = occupied + tombstones
+)
+
+fun strIndexNew(): StrIndex {
+  var meta = Buf<U64>()
+  meta.push(0u64)
+  meta.push(0u64)
+  StrIndex(Buf<String>(), Buf<U64>(), Bytes(), meta)
+}
+
+private fun strIndexRehash(m: &mut StrIndex, newCap: U64) {
+  var newKeys = Buf<String>()
+  var newVals = Buf<U64>()
+  var newStates = Bytes()
+  for (i in 0u64 until newCap) {
+    newKeys.push("")
+    newVals.push(0u64)
+    newStates.push(0u8)
+  }
+  val mask = newCap - 1u64
+  var live = 0u64
+  val oldCap = m.states.len
+  for (i in 0u64 until oldCap) {
+    if (m.states[i] == 1u8) {
+      val k = m.keys[i].share()
+      val v = m.vals[i]
+      val start = fnv1a64(k) & mask
+      for (step in 0u64 until newCap) {
+        val slot = (start +% step) & mask
+        if (newStates[slot] == 0u8) {
+          newKeys[slot] = k.share()
+          newVals[slot] = v
+          newStates[slot] = 1u8
+          live = live + 1u64
+          break
+        }
+      }
+    }
+  }
+  var newMeta = Buf<U64>()
+  newMeta.push(live)
+  newMeta.push(live)
+  m = StrIndex(newKeys, newVals, newStates, newMeta)
+}
+
+fun mapU64Get(m: &StrIndex, k: &String): U64? {
+  val cap = m.states.len
+  if (cap == 0u64) { return null }
+  val mask = cap - 1u64
+  val start = fnv1a64(k) & mask
+  for (step in 0u64 until cap) {
+    val slot = (start +% step) & mask
+    val st = m.states[slot]
+    if (st == 0u8) { return null }
+    if (st == 1u8 && m.keys[slot] == k) {
+      return m.vals[slot]
+    }
+  }
+  null
+}
+
+fun mapU64Contains(m: &StrIndex, k: &String): Bool = mapU64Get(m, k) != null
+
+fun mapU64Set(m: &mut StrIndex, k: String, v: U64) {
+  var cap = m.states.len
+  if (cap == 0u64) {
+    strIndexRehash(m, 16u64)
+    cap = 16u64
+  } else if ((m.meta[1] +% 1u64) *% 10u64 >= cap *% 7u64) {
+    val nextCap = if (m.meta[0] *% 4u64 < cap && cap >= 32u64) { cap } else { cap *% 2u64 }
+    strIndexRehash(m, nextCap)
+    cap = nextCap
+  }
+  val mask = cap - 1u64
+  val start = fnv1a64(k) & mask
+  var firstTomb = cap
+  for (step in 0u64 until cap) {
+    val slot = (start +% step) & mask
+    val st = m.states[slot]
+    if (st == 0u8) {
+      val dst = if (firstTomb < cap) { firstTomb } else { slot }
+      val wasEmpty = firstTomb >= cap
+      m.keys[dst] = k.share()
+      m.vals[dst] = v
+      m.states[dst] = 1u8
+      m.meta[0] = m.meta[0] + 1u64
+      if (wasEmpty) { m.meta[1] = m.meta[1] + 1u64 }
+      return
+    }
+    if (st == 2u8) {
+      if (firstTomb == cap) { firstTomb = slot }
+    } else if (m.keys[slot] == k) {
+      m.vals[slot] = v
+      return
+    }
+  }
+  if (firstTomb < cap) {
+    m.keys[firstTomb] = k.share()
+    m.vals[firstTomb] = v
+    m.states[firstTomb] = 1u8
+    m.meta[0] = m.meta[0] + 1u64
+  }
+}
+
+fun mapU64Remove(m: &mut StrIndex, k: &String): U64? {
+  val cap = m.states.len
+  if (cap == 0u64) { return null }
+  val mask = cap - 1u64
+  val start = fnv1a64(k) & mask
+  for (step in 0u64 until cap) {
+    val slot = (start +% step) & mask
+    val st = m.states[slot]
+    if (st == 0u8) { return null }
+    if (st == 1u8 && m.keys[slot] == k) {
+      val old = m.vals[slot]
+      m.keys[slot] = ""
+      m.vals[slot] = 0u64
+      m.states[slot] = 2u8
+      if (m.meta[0] > 0u64) { m.meta[0] = m.meta[0] - 1u64 }
+      return old
+    }
+  }
+  null
+}
+
+data ThemeEntry(val key: String, val value: String, val options: U32, val alive: Bool)
+
+data ThemeKV(val key: String, val value: String)
+
+data Theme(
+  val entries: Buf<ThemeEntry>,
+  val index: StrIndex,
+  val keyframes: Buf<U64>,
+  val prefix: String,
+)
+
+fun emptyTheme(): Theme = Theme(Buf<ThemeEntry>(), strIndexNew(), Buf<U64>(), "")
+
+// Namespace collision exclusions (exact Tailwind v4 `cr` table)
+fun isExcludedFromNamespace(key: &String, ns: &String): Bool {
+  if (ns == "--font") {
+    return key == "--font-weight" || strStartsWith(key, "--font-weight-") ||
+           key == "--font-size" || strStartsWith(key, "--font-size-")
+  }
+  if (ns == "--inset") {
+    return key == "--inset-shadow" || strStartsWith(key, "--inset-shadow-") ||
+           key == "--inset-ring" || strStartsWith(key, "--inset-ring-")
+  }
+  if (ns == "--text") {
+    return key == "--text-color" || strStartsWith(key, "--text-color-") ||
+           key == "--text-decoration-color" || strStartsWith(key, "--text-decoration-color-") ||
+           key == "--text-decoration-thickness" || strStartsWith(key, "--text-decoration-thickness-") ||
+           key == "--text-indent" || strStartsWith(key, "--text-indent-") ||
+           key == "--text-shadow" || strStartsWith(key, "--text-shadow-") ||
+           key == "--text-underline-offset" || strStartsWith(key, "--text-underline-offset-")
+  }
+  if (ns == "--grid-column") {
+    return key == "--grid-column-start" || strStartsWith(key, "--grid-column-start-") ||
+           key == "--grid-column-end" || strStartsWith(key, "--grid-column-end-")
+  }
+  if (ns == "--grid-row") {
+    return key == "--grid-row-start" || strStartsWith(key, "--grid-row-start-") ||
+           key == "--grid-row-end" || strStartsWith(key, "--grid-row-end-")
+  }
+  false
+}
+
+fun Theme.prefixKey(&this, key: &String): String {
+  if (this.prefix.len == 0u64) { return key.share() }
+  if (strStartsWith(key, "--")) {
+    val rest = strSlice(key, 2u64, key.len)
+    return "--${this.prefix}-${rest}"
+  }
+  key.share()
+}
+
+fun Theme.unprefixKey(&this, key: &String): String {
+  if (this.prefix.len == 0u64) { return key.share() }
+  val pfx = "--${this.prefix}-"
+  if (strStartsWith(key, pfx)) {
+    val rest = strSlice(key, pfx.len, key.len)
+    return "--${rest}"
+  }
+  key.share()
+}
+
+fun Theme.clearNamespace(&mut this, ns: &String, clearOptions: U32) {
+  for (i in 0u64 until this.entries.len) {
+    val ent = this.entries[i].share()
+    if (ent.alive && strStartsWith(ent.key, ns)) {
+      if (clearOptions == 0u32 || (ent.options & clearOptions) == clearOptions) {
+        if (!isExcludedFromNamespace(ent.key, ns)) {
+          val _r = mapU64Remove(this.index, ent.key)
+          this.entries[i] = ThemeEntry(ent.key.share(), "", 0u32, false)
+        }
+      }
+    }
+  }
+}
+
+fun Theme.add(&mut this, key: &String, value: &String, options: U32) {
+  if (strEndsWith(key, "-*")) {
+    if (value == "initial") {
+      if (key == "--*") {
+        this = Theme(Buf<ThemeEntry>(), strIndexNew(), this.keyframes.share(), this.prefix.share())
+      } else {
+        val ns = strSlice(key, 0u64, key.len - 2u64)
+        this.clearNamespace(ns, 0u32)
+      }
+    }
+    return
+  }
+  val existingIdx = mapU64Get(this.index, key)
+  if ((options & THEME_DEFAULT) != 0u32 && existingIdx != null) {
+    val idx = existingIdx
+    val ent = this.entries[idx].share()
+    if (ent.alive && (ent.options & THEME_DEFAULT) == 0u32) {
+      return
+    }
+  }
+  if (value == "initial") {
+    if (existingIdx != null) {
+      val idx = existingIdx
+      val ent = this.entries[idx].share()
+      val _r = mapU64Remove(this.index, key)
+      this.entries[idx] = ThemeEntry(ent.key.share(), "", 0u32, false)
+    }
+    return
+  }
+  if (existingIdx != null) {
+    val idx = existingIdx
+    this.entries[idx] = ThemeEntry(key.share(), value.share(), options, true)
+  } else {
+    val idx = this.entries.len
+    this.entries.push(ThemeEntry(key.share(), value.share(), options, true))
+    mapU64Set(this.index, key.share(), idx)
+  }
+}
+
+fun Theme.getOptions(&this, rawKey: &String): U32 {
+  val unp = this.unprefixKey(rawKey)
+  val key = cssUnescape(unp)
+  val idx = mapU64Get(this.index, key) ?: return 0u32
+  val ent = this.entries[idx].share()
+  if (ent.alive) { ent.options } else { 0u32 }
+}
+
+fun Theme.getRawValue(&this, rawKey: &String): String? {
+  val unp = this.unprefixKey(rawKey)
+  val key = cssUnescape(unp)
+  val idx = mapU64Get(this.index, key) ?: return null
+  val ent = this.entries[idx].share()
+  if (ent.alive) { ent.value.share() } else { null }
+}
+
+fun Theme.markUsedVariable(&mut this, rawKey: &String): Bool {
+  val unp = this.unprefixKey(rawKey)
+  val key = cssUnescape(unp)
+  val idx = mapU64Get(this.index, key) ?: return false
+  val ent = this.entries[idx].share()
+  if (!ent.alive) { return false }
+  val wasUsed = (ent.options & THEME_USED) != 0u32
+  if (!wasUsed) {
+    this.entries[idx] = ThemeEntry(ent.key.share(), ent.value.share(), ent.options | THEME_USED, true)
+  }
+  !wasUsed
+}
+
+fun Theme.findIdx(&this, candidateValue: String?, namespaces: &Buf<String>): U64? {
+  val hasVal = candidateValue != null
+  val cv = candidateValue ?: ""
+  for (i in 0u64 until namespaces.len) {
+    val ns = namespaces[i].share()
+    val directKey = if (hasVal) { "${ns}-${cv}" } else { ns.share() }
+    val idx = mapU64Get(this.index, directKey)
+    if (idx != null) {
+      val k = idx
+      if (this.entries[k].alive && !isExcludedFromNamespace(directKey, ns)) {
+        return k
+      }
+    } else if (hasVal && strContainsByte(cv, 46u8)) {
+      val underscored = strReplaceAll(cv, ".", "_")
+      val altKey = "${ns}-${underscored}"
+      val aidx = mapU64Get(this.index, altKey)
+      if (aidx != null) {
+        val k = aidx
+        if (this.entries[k].alive && !isExcludedFromNamespace(altKey, ns)) {
+          return k
+        }
+      }
+    }
+  }
+  null
+}
+
+fun Theme.varRefAt(&this, idx: U64): String {
+  val ent = this.entries[idx].share()
+  val pfxKey = this.prefixKey(ent.key)
+  val esc = cssEscape(pfxKey)
+  if ((ent.options & THEME_REFERENCE) != 0u32) {
+    val v = ent.value.share()
+    return "var(${esc}, ${v})"
+  }
+  "var(${esc})"
+}
+
+fun Theme.resolve(&this, candidateValue: String?, namespaces: &Buf<String>, extraOptions: U32): String? {
+  val idx = this.findIdx(candidateValue, namespaces) ?: return null
+  val ent = this.entries[idx].share()
+  if (((extraOptions | ent.options) & THEME_INLINE) != 0u32) {
+    return ent.value.share()
+  }
+  this.varRefAt(idx)
+}
+
+fun Theme.resolveOne(&this, candidateValue: String?, ns: String): String? {
+  var list = Buf<String>()
+  list.push(ns)
+  this.resolve(candidateValue, list, 0u32)
+}
+
+fun Theme.resolveTwo(&this, candidateValue: String?, ns1: String, ns2: String): String? {
+  var list = Buf<String>()
+  list.push(ns1)
+  list.push(ns2)
+  this.resolve(candidateValue, list, 0u32)
+}
+
+fun Theme.resolveThree(&this, candidateValue: String?, ns1: String, ns2: String, ns3: String): String? {
+  var list = Buf<String>()
+  list.push(ns1)
+  list.push(ns2)
+  list.push(ns3)
+  this.resolve(candidateValue, list, 0u32)
+}
+
+fun Theme.resolveValue(&this, candidateValue: String?, namespaces: &Buf<String>): String? {
+  val idx = this.findIdx(candidateValue, namespaces) ?: return null
+  val ent = this.entries[idx].share()
+  ent.value.share()
+}
+
+fun Theme.resolveValueOne(&this, candidateValue: String?, ns: String): String? {
+  var list = Buf<String>()
+  list.push(ns)
+  this.resolveValue(candidateValue, list)
+}
+
+// Resolve a primary value plus optional sub-tokens like `--line-height`, `--letter-spacing`, `--font-weight`
+data ResolvedWith(val found: Bool, val value: String, val extra: Buf<ThemeKV>)
+
+fun ResolvedWith.getExtra(&this, subKey: &String): String? {
+  for (i in 0u64 until this.extra.len) {
+    if (this.extra[i].key == subKey) {
+      return this.extra[i].value.share()
+    }
+  }
+  null
+}
+
+fun Theme.resolveWith(&this, candidateValue: &String, namespaces: &Buf<String>, subKeys: &Buf<String>): ResolvedWith {
+  val idx = this.findIdx(candidateValue.share(), namespaces)
+  if (idx == null) {
+    return ResolvedWith(false, "", Buf<ThemeKV>())
+  }
+  val ent = this.entries[idx].share()
+  var extra = Buf<ThemeKV>()
+  for (i in 0u64 until subKeys.len) {
+    val sk = subKeys[i].share()
+    val fullSub = "${ent.key}${sk}"
+    val subIdx = mapU64Get(this.index, fullSub)
+    if (subIdx != null) {
+      val sidx = subIdx
+      val subEnt = this.entries[sidx].share()
+      if (subEnt.alive) {
+        val subVal = if ((subEnt.options & THEME_INLINE) != 0u32) {
+          subEnt.value.share()
+        } else {
+          this.varRefAt(sidx)
+        }
+        extra.push(ThemeKV(sk, subVal))
+      }
+    }
+  }
+  val mainVal = if ((ent.options & THEME_INLINE) != 0u32) {
+    ent.value.share()
+  } else {
+    this.varRefAt(idx)
+  }
+  ResolvedWith(true, mainVal, extra)
+}
+
+// Return all entries in a namespace (e.g. `--breakpoint` -> `[("sm", "40rem"), ...]`)
+fun Theme.namespaceEntries(&this, ns: &String): Buf<ThemeKV> {
+  var out = Buf<ThemeKV>()
+  val pfx = "${ns}-"
+  for (i in 0u64 until this.entries.len) {
+    val ent = this.entries[i].share()
+    if (ent.alive) {
+      if (ent.key == ns) {
+        out.push(ThemeKV("", ent.value.share()))
+      } else if (strStartsWith(ent.key, pfx) && !isExcludedFromNamespace(ent.key, ns)) {
+        val rest = strSlice(ent.key, pfx.len, ent.key.len)
+        if (!strContains(rest, "--")) {
+          out.push(ThemeKV(rest, ent.value.share()))
+        }
+      }
+    }
+  }
+  out
+}
+
+fun Theme.addKeyframe(&mut this, nodeId: U64) {
+  this.keyframes.push(nodeId)
+}
+
+fun Theme.setPrefix(&mut this, pfx: String) {
+  this = Theme(this.entries.share(), this.index.share(), this.keyframes.share(), pfx)
+}
+
+// ---- Complete Tailwind CSS v4.1.18 Default Theme & Preflight CSS ----
+
+fun defaultThemeCss(): String {
+  var sb = strBufCap(16384u64)
+  sb.pushStr("@theme default {\n")
+  sb.pushStr("  --font-sans: ui-sans-serif, system-ui, sans-serif, \"Apple Color Emoji\", \"Segoe UI Emoji\", \"Segoe UI Symbol\", \"Noto Color Emoji\";\n")
+  sb.pushStr("  --font-serif: ui-serif, Georgia, Cambria, \"Times New Roman\", Times, serif;\n")
+  sb.pushStr("  --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, \"Liberation Mono\", \"Courier New\", monospace;\n")
+
+  // Red
+  sb.pushStr("  --color-red-50: oklch(97.1% 0.013 17.38);\n")
+  sb.pushStr("  --color-red-100: oklch(93.6% 0.032 17.717);\n")
+  sb.pushStr("  --color-red-200: oklch(88.5% 0.062 18.334);\n")
+  sb.pushStr("  --color-red-300: oklch(80.8% 0.114 19.571);\n")
+  sb.pushStr("  --color-red-400: oklch(70.4% 0.191 22.216);\n")
+  sb.pushStr("  --color-red-500: oklch(63.7% 0.237 25.331);\n")
+  sb.pushStr("  --color-red-600: oklch(57.7% 0.245 27.325);\n")
+  sb.pushStr("  --color-red-700: oklch(50.5% 0.213 27.518);\n")
+  sb.pushStr("  --color-red-800: oklch(44.4% 0.177 26.899);\n")
+  sb.pushStr("  --color-red-900: oklch(39.6% 0.141 25.723);\n")
+  sb.pushStr("  --color-red-950: oklch(25.8% 0.092 26.042);\n")
+
+  // Orange
+  sb.pushStr("  --color-orange-50: oklch(98% 0.016 73.684);\n")
+  sb.pushStr("  --color-orange-100: oklch(95.4% 0.038 75.164);\n")
+  sb.pushStr("  --color-orange-200: oklch(90.1% 0.076 70.697);\n")
+  sb.pushStr("  --color-orange-300: oklch(83.7% 0.128 66.29);\n")
+  sb.pushStr("  --color-orange-400: oklch(75% 0.183 55.934);\n")
+  sb.pushStr("  --color-orange-500: oklch(70.5% 0.213 47.604);\n")
+  sb.pushStr("  --color-orange-600: oklch(64.6% 0.222 41.116);\n")
+  sb.pushStr("  --color-orange-700: oklch(55.3% 0.195 38.402);\n")
+  sb.pushStr("  --color-orange-800: oklch(47% 0.157 37.304);\n")
+  sb.pushStr("  --color-orange-900: oklch(40.8% 0.123 38.172);\n")
+  sb.pushStr("  --color-orange-950: oklch(26.6% 0.079 36.259);\n")
+
+  // Amber
+  sb.pushStr("  --color-amber-50: oklch(98.7% 0.022 95.277);\n")
+  sb.pushStr("  --color-amber-100: oklch(96.2% 0.059 95.617);\n")
+  sb.pushStr("  --color-amber-200: oklch(92.4% 0.12 95.746);\n")
+  sb.pushStr("  --color-amber-300: oklch(87.9% 0.169 91.605);\n")
+  sb.pushStr("  --color-amber-400: oklch(82.8% 0.189 84.429);\n")
+  sb.pushStr("  --color-amber-500: oklch(76.9% 0.188 70.08);\n")
+  sb.pushStr("  --color-amber-600: oklch(66.6% 0.179 58.318);\n")
+  sb.pushStr("  --color-amber-700: oklch(55.5% 0.163 48.998);\n")
+  sb.pushStr("  --color-amber-800: oklch(47.3% 0.137 46.201);\n")
+  sb.pushStr("  --color-amber-900: oklch(41.4% 0.112 45.904);\n")
+  sb.pushStr("  --color-amber-950: oklch(27.9% 0.077 45.635);\n")
+
+  // Yellow
+  sb.pushStr("  --color-yellow-50: oklch(98.7% 0.026 102.212);\n")
+  sb.pushStr("  --color-yellow-100: oklch(97.3% 0.071 103.193);\n")
+  sb.pushStr("  --color-yellow-200: oklch(94.5% 0.129 101.54);\n")
+  sb.pushStr("  --color-yellow-300: oklch(90.5% 0.182 98.111);\n")
+  sb.pushStr("  --color-yellow-400: oklch(85.2% 0.199 91.936);\n")
+  sb.pushStr("  --color-yellow-500: oklch(79.5% 0.184 86.047);\n")
+  sb.pushStr("  --color-yellow-600: oklch(68.1% 0.162 75.834);\n")
+  sb.pushStr("  --color-yellow-700: oklch(55.4% 0.135 66.442);\n")
+  sb.pushStr("  --color-yellow-800: oklch(47.6% 0.114 61.907);\n")
+  sb.pushStr("  --color-yellow-900: oklch(42.1% 0.095 57.708);\n")
+  sb.pushStr("  --color-yellow-950: oklch(28.6% 0.066 53.813);\n")
+
+  // Lime
+  sb.pushStr("  --color-lime-50: oklch(98.6% 0.031 120.757);\n")
+  sb.pushStr("  --color-lime-100: oklch(96.7% 0.067 122.328);\n")
+  sb.pushStr("  --color-lime-200: oklch(93.8% 0.127 124.321);\n")
+  sb.pushStr("  --color-lime-300: oklch(89.7% 0.196 126.665);\n")
+  sb.pushStr("  --color-lime-400: oklch(84.1% 0.238 128.85);\n")
+  sb.pushStr("  --color-lime-500: oklch(76.8% 0.233 130.85);\n")
+  sb.pushStr("  --color-lime-600: oklch(64.8% 0.2 131.684);\n")
+  sb.pushStr("  --color-lime-700: oklch(53.2% 0.157 131.589);\n")
+  sb.pushStr("  --color-lime-800: oklch(45.3% 0.124 130.933);\n")
+  sb.pushStr("  --color-lime-900: oklch(40.5% 0.101 131.063);\n")
+  sb.pushStr("  --color-lime-950: oklch(27.4% 0.072 132.109);\n")
+
+  // Green
+  sb.pushStr("  --color-green-50: oklch(98.2% 0.018 155.826);\n")
+  sb.pushStr("  --color-green-100: oklch(96.2% 0.044 156.743);\n")
+  sb.pushStr("  --color-green-200: oklch(92.5% 0.084 155.995);\n")
+  sb.pushStr("  --color-green-300: oklch(87.1% 0.15 154.449);\n")
+  sb.pushStr("  --color-green-400: oklch(79.2% 0.209 151.711);\n")
+  sb.pushStr("  --color-green-500: oklch(72.3% 0.219 149.579);\n")
+  sb.pushStr("  --color-green-600: oklch(62.7% 0.194 149.214);\n")
+  sb.pushStr("  --color-green-700: oklch(52.7% 0.154 150.069);\n")
+  sb.pushStr("  --color-green-800: oklch(44.8% 0.119 151.328);\n")
+  sb.pushStr("  --color-green-900: oklch(39.3% 0.095 152.535);\n")
+  sb.pushStr("  --color-green-950: oklch(26.6% 0.065 152.934);\n")
+
+  // Emerald
+  sb.pushStr("  --color-emerald-50: oklch(97.9% 0.021 166.113);\n")
+  sb.pushStr("  --color-emerald-100: oklch(95% 0.052 163.051);\n")
+  sb.pushStr("  --color-emerald-200: oklch(90.5% 0.093 164.15);\n")
+  sb.pushStr("  --color-emerald-300: oklch(84.5% 0.143 164.978);\n")
+  sb.pushStr("  --color-emerald-400: oklch(76.5% 0.177 163.223);\n")
+  sb.pushStr("  --color-emerald-500: oklch(69.6% 0.17 162.48);\n")
+  sb.pushStr("  --color-emerald-600: oklch(59.6% 0.145 163.225);\n")
+  sb.pushStr("  --color-emerald-700: oklch(50.8% 0.118 165.612);\n")
+  sb.pushStr("  --color-emerald-800: oklch(43.2% 0.095 166.913);\n")
+  sb.pushStr("  --color-emerald-900: oklch(37.8% 0.077 168.94);\n")
+  sb.pushStr("  --color-emerald-950: oklch(26.2% 0.051 172.552);\n")
+
+  // Teal
+  sb.pushStr("  --color-teal-50: oklch(98.4% 0.014 180.72);\n")
+  sb.pushStr("  --color-teal-100: oklch(95.3% 0.051 180.801);\n")
+  sb.pushStr("  --color-teal-200: oklch(91% 0.096 180.426);\n")
+  sb.pushStr("  --color-teal-300: oklch(85.5% 0.138 181.071);\n")
+  sb.pushStr("  --color-teal-400: oklch(77.7% 0.152 181.912);\n")
+  sb.pushStr("  --color-teal-500: oklch(70.4% 0.14 182.503);\n")
+  sb.pushStr("  --color-teal-600: oklch(60% 0.118 184.704);\n")
+  sb.pushStr("  --color-teal-700: oklch(51.1% 0.096 186.391);\n")
+  sb.pushStr("  --color-teal-800: oklch(43.7% 0.078 188.216);\n")
+  sb.pushStr("  --color-teal-900: oklch(38.6% 0.063 188.416);\n")
+  sb.pushStr("  --color-teal-950: oklch(27.7% 0.046 192.524);\n")
+
+  // Cyan
+  sb.pushStr("  --color-cyan-50: oklch(98.4% 0.019 200.873);\n")
+  sb.pushStr("  --color-cyan-100: oklch(95.6% 0.045 203.388);\n")
+  sb.pushStr("  --color-cyan-200: oklch(91.7% 0.08 205.041);\n")
+  sb.pushStr("  --color-cyan-300: oklch(86.5% 0.127 207.078);\n")
+  sb.pushStr("  --color-cyan-400: oklch(78.9% 0.154 211.53);\n")
+  sb.pushStr("  --color-cyan-500: oklch(71.5% 0.143 215.221);\n")
+  sb.pushStr("  --color-cyan-600: oklch(60.9% 0.126 221.723);\n")
+  sb.pushStr("  --color-cyan-700: oklch(52% 0.105 223.128);\n")
+  sb.pushStr("  --color-cyan-800: oklch(45% 0.085 224.283);\n")
+  sb.pushStr("  --color-cyan-900: oklch(39.8% 0.07 227.392);\n")
+  sb.pushStr("  --color-cyan-950: oklch(30.2% 0.056 229.695);\n")
+
+  // Sky
+  sb.pushStr("  --color-sky-50: oklch(97.7% 0.013 236.62);\n")
+  sb.pushStr("  --color-sky-100: oklch(95.1% 0.026 236.824);\n")
+  sb.pushStr("  --color-sky-200: oklch(90.1% 0.058 230.902);\n")
+  sb.pushStr("  --color-sky-300: oklch(82.8% 0.111 230.318);\n")
+  sb.pushStr("  --color-sky-400: oklch(74.6% 0.16 232.661);\n")
+  sb.pushStr("  --color-sky-500: oklch(68.5% 0.169 237.323);\n")
+  sb.pushStr("  --color-sky-600: oklch(58.8% 0.158 241.966);\n")
+  sb.pushStr("  --color-sky-700: oklch(50% 0.134 242.749);\n")
+  sb.pushStr("  --color-sky-800: oklch(44.3% 0.11 240.79);\n")
+  sb.pushStr("  --color-sky-900: oklch(39.1% 0.09 240.876);\n")
+  sb.pushStr("  --color-sky-950: oklch(29.3% 0.066 243.157);\n")
+
+  // Blue
+  sb.pushStr("  --color-blue-50: oklch(97% 0.014 254.604);\n")
+  sb.pushStr("  --color-blue-100: oklch(93.2% 0.032 255.585);\n")
+  sb.pushStr("  --color-blue-200: oklch(88.2% 0.059 254.128);\n")
+  sb.pushStr("  --color-blue-300: oklch(80.9% 0.105 251.813);\n")
+  sb.pushStr("  --color-blue-400: oklch(70.7% 0.165 254.624);\n")
+  sb.pushStr("  --color-blue-500: oklch(62.3% 0.214 259.815);\n")
+  sb.pushStr("  --color-blue-600: oklch(54.6% 0.245 262.881);\n")
+  sb.pushStr("  --color-blue-700: oklch(48.8% 0.243 264.376);\n")
+  sb.pushStr("  --color-blue-800: oklch(42.4% 0.199 265.638);\n")
+  sb.pushStr("  --color-blue-900: oklch(37.9% 0.146 265.522);\n")
+  sb.pushStr("  --color-blue-950: oklch(28.2% 0.091 267.935);\n")
+
+  // Indigo
+  sb.pushStr("  --color-indigo-50: oklch(96.2% 0.018 272.314);\n")
+  sb.pushStr("  --color-indigo-100: oklch(93% 0.034 272.788);\n")
+  sb.pushStr("  --color-indigo-200: oklch(87% 0.065 274.039);\n")
+  sb.pushStr("  --color-indigo-300: oklch(78.5% 0.115 274.713);\n")
+  sb.pushStr("  --color-indigo-400: oklch(67.3% 0.182 276.935);\n")
+  sb.pushStr("  --color-indigo-500: oklch(58.5% 0.233 277.117);\n")
+  sb.pushStr("  --color-indigo-600: oklch(51.1% 0.262 276.966);\n")
+  sb.pushStr("  --color-indigo-700: oklch(45.7% 0.24 277.023);\n")
+  sb.pushStr("  --color-indigo-800: oklch(39.8% 0.195 277.366);\n")
+  sb.pushStr("  --color-indigo-900: oklch(35.9% 0.144 278.697);\n")
+  sb.pushStr("  --color-indigo-950: oklch(25.7% 0.09 281.288);\n")
+
+  // Violet
+  sb.pushStr("  --color-violet-50: oklch(96.9% 0.016 293.756);\n")
+  sb.pushStr("  --color-violet-100: oklch(94.3% 0.029 294.588);\n")
+  sb.pushStr("  --color-violet-200: oklch(89.4% 0.057 293.283);\n")
+  sb.pushStr("  --color-violet-300: oklch(81.1% 0.111 293.571);\n")
+  sb.pushStr("  --color-violet-400: oklch(70.2% 0.183 293.541);\n")
+  sb.pushStr("  --color-violet-500: oklch(60.6% 0.25 292.717);\n")
+  sb.pushStr("  --color-violet-600: oklch(54.1% 0.281 293.009);\n")
+  sb.pushStr("  --color-violet-700: oklch(49.1% 0.27 292.581);\n")
+  sb.pushStr("  --color-violet-800: oklch(43.2% 0.232 292.759);\n")
+  sb.pushStr("  --color-violet-900: oklch(38% 0.189 293.745);\n")
+  sb.pushStr("  --color-violet-950: oklch(28.3% 0.141 291.089);\n")
+
+  // Purple
+  sb.pushStr("  --color-purple-50: oklch(97.7% 0.014 308.299);\n")
+  sb.pushStr("  --color-purple-100: oklch(94.6% 0.033 307.174);\n")
+  sb.pushStr("  --color-purple-200: oklch(90.2% 0.063 306.703);\n")
+  sb.pushStr("  --color-purple-300: oklch(82.7% 0.119 306.383);\n")
+  sb.pushStr("  --color-purple-400: oklch(71.4% 0.203 305.504);\n")
+  sb.pushStr("  --color-purple-500: oklch(62.7% 0.265 303.9);\n")
+  sb.pushStr("  --color-purple-600: oklch(55.8% 0.288 302.321);\n")
+  sb.pushStr("  --color-purple-700: oklch(49.6% 0.265 301.924);\n")
+  sb.pushStr("  --color-purple-800: oklch(43.8% 0.218 303.724);\n")
+  sb.pushStr("  --color-purple-900: oklch(38.1% 0.176 304.987);\n")
+  sb.pushStr("  --color-purple-950: oklch(29.1% 0.149 302.717);\n")
+
+  // Fuchsia
+  sb.pushStr("  --color-fuchsia-50: oklch(97.7% 0.017 320.058);\n")
+  sb.pushStr("  --color-fuchsia-100: oklch(95.2% 0.037 318.852);\n")
+  sb.pushStr("  --color-fuchsia-200: oklch(90.3% 0.076 319.62);\n")
+  sb.pushStr("  --color-fuchsia-300: oklch(83.3% 0.145 321.434);\n")
+  sb.pushStr("  --color-fuchsia-400: oklch(74% 0.238 322.16);\n")
+  sb.pushStr("  --color-fuchsia-500: oklch(66.7% 0.295 322.15);\n")
+  sb.pushStr("  --color-fuchsia-600: oklch(59.1% 0.293 322.896);\n")
+  sb.pushStr("  --color-fuchsia-700: oklch(51.8% 0.253 323.949);\n")
+  sb.pushStr("  --color-fuchsia-800: oklch(45.2% 0.211 324.591);\n")
+  sb.pushStr("  --color-fuchsia-900: oklch(40.1% 0.17 325.612);\n")
+  sb.pushStr("  --color-fuchsia-950: oklch(29.3% 0.136 325.661);\n")
+
+  // Pink
+  sb.pushStr("  --color-pink-50: oklch(97.1% 0.014 343.198);\n")
+  sb.pushStr("  --color-pink-100: oklch(94.8% 0.028 342.258);\n")
+  sb.pushStr("  --color-pink-200: oklch(89.9% 0.061 343.231);\n")
+  sb.pushStr("  --color-pink-300: oklch(82.3% 0.12 346.018);\n")
+  sb.pushStr("  --color-pink-400: oklch(71.8% 0.202 349.761);\n")
+  sb.pushStr("  --color-pink-500: oklch(65.6% 0.241 354.308);\n")
+  sb.pushStr("  --color-pink-600: oklch(59.2% 0.249 0.584);\n")
+  sb.pushStr("  --color-pink-700: oklch(52.5% 0.223 3.958);\n")
+  sb.pushStr("  --color-pink-800: oklch(45.9% 0.187 3.815);\n")
+  sb.pushStr("  --color-pink-900: oklch(40.8% 0.153 2.432);\n")
+  sb.pushStr("  --color-pink-950: oklch(28.4% 0.109 3.907);\n")
+
+  // Rose
+  sb.pushStr("  --color-rose-50: oklch(96.9% 0.015 12.422);\n")
+  sb.pushStr("  --color-rose-100: oklch(94.1% 0.03 12.58);\n")
+  sb.pushStr("  --color-rose-200: oklch(89.2% 0.058 10.001);\n")
+  sb.pushStr("  --color-rose-300: oklch(81% 0.117 11.638);\n")
+  sb.pushStr("  --color-rose-400: oklch(71.2% 0.194 13.428);\n")
+  sb.pushStr("  --color-rose-500: oklch(64.5% 0.246 16.439);\n")
+  sb.pushStr("  --color-rose-600: oklch(58.6% 0.253 17.585);\n")
+  sb.pushStr("  --color-rose-700: oklch(51.4% 0.222 16.935);\n")
+  sb.pushStr("  --color-rose-800: oklch(45.5% 0.188 13.697);\n")
+  sb.pushStr("  --color-rose-900: oklch(41% 0.159 10.272);\n")
+  sb.pushStr("  --color-rose-950: oklch(27.1% 0.105 12.094);\n")
+
+  // Slate
+  sb.pushStr("  --color-slate-50: oklch(98.4% 0.003 247.858);\n")
+  sb.pushStr("  --color-slate-100: oklch(96.8% 0.007 247.896);\n")
+  sb.pushStr("  --color-slate-200: oklch(92.9% 0.013 255.508);\n")
+  sb.pushStr("  --color-slate-300: oklch(86.9% 0.022 252.894);\n")
+  sb.pushStr("  --color-slate-400: oklch(70.4% 0.04 256.788);\n")
+  sb.pushStr("  --color-slate-500: oklch(55.4% 0.046 257.417);\n")
+  sb.pushStr("  --color-slate-600: oklch(44.6% 0.043 257.281);\n")
+  sb.pushStr("  --color-slate-700: oklch(37.2% 0.044 257.287);\n")
+  sb.pushStr("  --color-slate-800: oklch(27.9% 0.041 260.031);\n")
+  sb.pushStr("  --color-slate-900: oklch(20.8% 0.042 265.755);\n")
+  sb.pushStr("  --color-slate-950: oklch(12.9% 0.042 264.695);\n")
+
+  // Gray
+  sb.pushStr("  --color-gray-50: oklch(98.5% 0.002 247.839);\n")
+  sb.pushStr("  --color-gray-100: oklch(96.7% 0.003 264.542);\n")
+  sb.pushStr("  --color-gray-200: oklch(92.8% 0.006 264.531);\n")
+  sb.pushStr("  --color-gray-300: oklch(87.2% 0.01 258.338);\n")
+  sb.pushStr("  --color-gray-400: oklch(70.7% 0.022 261.325);\n")
+  sb.pushStr("  --color-gray-500: oklch(55.1% 0.027 264.364);\n")
+  sb.pushStr("  --color-gray-600: oklch(44.6% 0.03 256.802);\n")
+  sb.pushStr("  --color-gray-700: oklch(37.3% 0.034 259.733);\n")
+  sb.pushStr("  --color-gray-800: oklch(27.8% 0.033 256.848);\n")
+  sb.pushStr("  --color-gray-900: oklch(21% 0.034 264.665);\n")
+  sb.pushStr("  --color-gray-950: oklch(13% 0.028 261.692);\n")
+
+  // Zinc
+  sb.pushStr("  --color-zinc-50: oklch(98.5% 0 0);\n")
+  sb.pushStr("  --color-zinc-100: oklch(96.7% 0.001 286.375);\n")
+  sb.pushStr("  --color-zinc-200: oklch(92% 0.004 286.32);\n")
+  sb.pushStr("  --color-zinc-300: oklch(87.1% 0.006 286.286);\n")
+  sb.pushStr("  --color-zinc-400: oklch(70.5% 0.015 286.067);\n")
+  sb.pushStr("  --color-zinc-500: oklch(55.2% 0.016 285.938);\n")
+  sb.pushStr("  --color-zinc-600: oklch(44.2% 0.017 285.786);\n")
+  sb.pushStr("  --color-zinc-700: oklch(37% 0.013 285.805);\n")
+  sb.pushStr("  --color-zinc-800: oklch(27.4% 0.006 286.033);\n")
+  sb.pushStr("  --color-zinc-900: oklch(21% 0.006 285.885);\n")
+  sb.pushStr("  --color-zinc-950: oklch(14.1% 0.005 285.823);\n")
+
+  // Neutral
+  sb.pushStr("  --color-neutral-50: oklch(98.5% 0 0);\n")
+  sb.pushStr("  --color-neutral-100: oklch(97% 0 0);\n")
+  sb.pushStr("  --color-neutral-200: oklch(92.2% 0 0);\n")
+  sb.pushStr("  --color-neutral-300: oklch(87% 0 0);\n")
+  sb.pushStr("  --color-neutral-400: oklch(70.8% 0 0);\n")
+  sb.pushStr("  --color-neutral-500: oklch(55.6% 0 0);\n")
+  sb.pushStr("  --color-neutral-600: oklch(43.9% 0 0);\n")
+  sb.pushStr("  --color-neutral-700: oklch(37.1% 0 0);\n")
+  sb.pushStr("  --color-neutral-800: oklch(26.9% 0 0);\n")
+  sb.pushStr("  --color-neutral-900: oklch(20.5% 0 0);\n")
+  sb.pushStr("  --color-neutral-950: oklch(14.5% 0 0);\n")
+
+  // Stone
+  sb.pushStr("  --color-stone-50: oklch(98.5% 0.001 106.423);\n")
+  sb.pushStr("  --color-stone-100: oklch(97% 0.001 106.424);\n")
+  sb.pushStr("  --color-stone-200: oklch(92.3% 0.003 48.717);\n")
+  sb.pushStr("  --color-stone-300: oklch(86.9% 0.005 56.366);\n")
+  sb.pushStr("  --color-stone-400: oklch(70.9% 0.01 56.259);\n")
+  sb.pushStr("  --color-stone-500: oklch(55.3% 0.013 58.071);\n")
+  sb.pushStr("  --color-stone-600: oklch(44.4% 0.011 73.639);\n")
+  sb.pushStr("  --color-stone-700: oklch(37.4% 0.01 67.558);\n")
+  sb.pushStr("  --color-stone-800: oklch(26.8% 0.007 34.298);\n")
+  sb.pushStr("  --color-stone-900: oklch(21.6% 0.006 56.043);\n")
+  sb.pushStr("  --color-stone-950: oklch(14.7% 0.004 49.25);\n")
+
+  sb.pushStr("  --color-black: #000;\n")
+  sb.pushStr("  --color-white: #fff;\n")
+  sb.pushStr("  --spacing: 0.25rem;\n")
+
+  sb.pushStr("  --breakpoint-sm: 40rem;\n")
+  sb.pushStr("  --breakpoint-md: 48rem;\n")
+  sb.pushStr("  --breakpoint-lg: 64rem;\n")
+  sb.pushStr("  --breakpoint-xl: 80rem;\n")
+  sb.pushStr("  --breakpoint-2xl: 96rem;\n")
+
+  sb.pushStr("  --container-3xs: 16rem;\n")
+  sb.pushStr("  --container-2xs: 18rem;\n")
+  sb.pushStr("  --container-xs: 20rem;\n")
+  sb.pushStr("  --container-sm: 24rem;\n")
+  sb.pushStr("  --container-md: 28rem;\n")
+  sb.pushStr("  --container-lg: 32rem;\n")
+  sb.pushStr("  --container-xl: 36rem;\n")
+  sb.pushStr("  --container-2xl: 42rem;\n")
+  sb.pushStr("  --container-3xl: 48rem;\n")
+  sb.pushStr("  --container-4xl: 56rem;\n")
+  sb.pushStr("  --container-5xl: 64rem;\n")
+  sb.pushStr("  --container-6xl: 72rem;\n")
+  sb.pushStr("  --container-7xl: 80rem;\n")
+
+  sb.pushStr("  --text-xs: 0.75rem;\n")
+  sb.pushStr("  --text-xs--line-height: calc(1 / 0.75);\n")
+  sb.pushStr("  --text-sm: 0.875rem;\n")
+  sb.pushStr("  --text-sm--line-height: calc(1.25 / 0.875);\n")
+  sb.pushStr("  --text-base: 1rem;\n")
+  sb.pushStr("  --text-base--line-height: calc(1.5 / 1);\n")
+  sb.pushStr("  --text-lg: 1.125rem;\n")
+  sb.pushStr("  --text-lg--line-height: calc(1.75 / 1.125);\n")
+  sb.pushStr("  --text-xl: 1.25rem;\n")
+  sb.pushStr("  --text-xl--line-height: calc(1.75 / 1.25);\n")
+  sb.pushStr("  --text-2xl: 1.5rem;\n")
+  sb.pushStr("  --text-2xl--line-height: calc(2 / 1.5);\n")
+  sb.pushStr("  --text-3xl: 1.875rem;\n")
+  sb.pushStr("  --text-3xl--line-height: calc(2.25 / 1.875);\n")
+  sb.pushStr("  --text-4xl: 2.25rem;\n")
+  sb.pushStr("  --text-4xl--line-height: calc(2.5 / 2.25);\n")
+  sb.pushStr("  --text-5xl: 3rem;\n")
+  sb.pushStr("  --text-5xl--line-height: 1;\n")
+  sb.pushStr("  --text-6xl: 3.75rem;\n")
+  sb.pushStr("  --text-6xl--line-height: 1;\n")
+  sb.pushStr("  --text-7xl: 4.5rem;\n")
+  sb.pushStr("  --text-7xl--line-height: 1;\n")
+  sb.pushStr("  --text-8xl: 6rem;\n")
+  sb.pushStr("  --text-8xl--line-height: 1;\n")
+  sb.pushStr("  --text-9xl: 8rem;\n")
+  sb.pushStr("  --text-9xl--line-height: 1;\n")
+
+  sb.pushStr("  --font-weight-thin: 100;\n")
+  sb.pushStr("  --font-weight-extralight: 200;\n")
+  sb.pushStr("  --font-weight-light: 300;\n")
+  sb.pushStr("  --font-weight-normal: 400;\n")
+  sb.pushStr("  --font-weight-medium: 500;\n")
+  sb.pushStr("  --font-weight-semibold: 600;\n")
+  sb.pushStr("  --font-weight-bold: 700;\n")
+  sb.pushStr("  --font-weight-extrabold: 800;\n")
+  sb.pushStr("  --font-weight-black: 900;\n")
+
+  sb.pushStr("  --tracking-tighter: -0.05em;\n")
+  sb.pushStr("  --tracking-tight: -0.025em;\n")
+  sb.pushStr("  --tracking-normal: 0em;\n")
+  sb.pushStr("  --tracking-wide: 0.025em;\n")
+  sb.pushStr("  --tracking-wider: 0.05em;\n")
+  sb.pushStr("  --tracking-widest: 0.1em;\n")
+
+  sb.pushStr("  --leading-tight: 1.25;\n")
+  sb.pushStr("  --leading-snug: 1.375;\n")
+  sb.pushStr("  --leading-normal: 1.5;\n")
+  sb.pushStr("  --leading-relaxed: 1.625;\n")
+  sb.pushStr("  --leading-loose: 2;\n")
+
+  sb.pushStr("  --radius-xs: 0.125rem;\n")
+  sb.pushStr("  --radius-sm: 0.25rem;\n")
+  sb.pushStr("  --radius-md: 0.375rem;\n")
+  sb.pushStr("  --radius-lg: 0.5rem;\n")
+  sb.pushStr("  --radius-xl: 0.75rem;\n")
+  sb.pushStr("  --radius-2xl: 1rem;\n")
+  sb.pushStr("  --radius-3xl: 1.5rem;\n")
+  sb.pushStr("  --radius-4xl: 2rem;\n")
+
+  sb.pushStr("  --shadow-2xs: 0 1px rgb(0 0 0 / 0.05);\n")
+  sb.pushStr("  --shadow-xs: 0 1px 2px 0 rgb(0 0 0 / 0.05);\n")
+  sb.pushStr("  --shadow-sm: 0 1px 3px 0 rgb(0 0 0 / 0.1), 0 1px 2px -1px rgb(0 0 0 / 0.1);\n")
+  sb.pushStr("  --shadow-md: 0 4px 6px -1px rgb(0 0 0 / 0.1), 0 2px 4px -2px rgb(0 0 0 / 0.1);\n")
+  sb.pushStr("  --shadow-lg: 0 10px 15px -3px rgb(0 0 0 / 0.1), 0 4px 6px -4px rgb(0 0 0 / 0.1);\n")
+  sb.pushStr("  --shadow-xl: 0 20px 25px -5px rgb(0 0 0 / 0.1), 0 8px 10px -6px rgb(0 0 0 / 0.1);\n")
+  sb.pushStr("  --shadow-2xl: 0 25px 50px -12px rgb(0 0 0 / 0.25);\n")
+
+  sb.pushStr("  --inset-shadow-2xs: inset 0 1px rgb(0 0 0 / 0.05);\n")
+  sb.pushStr("  --inset-shadow-xs: inset 0 1px 1px rgb(0 0 0 / 0.05);\n")
+  sb.pushStr("  --inset-shadow-sm: inset 0 2px 4px rgb(0 0 0 / 0.05);\n")
+
+  sb.pushStr("  --drop-shadow-xs: 0 1px 1px rgb(0 0 0 / 0.05);\n")
+  sb.pushStr("  --drop-shadow-sm: 0 1px 2px rgb(0 0 0 / 0.15);\n")
+  sb.pushStr("  --drop-shadow-md: 0 3px 3px rgb(0 0 0 / 0.12);\n")
+  sb.pushStr("  --drop-shadow-lg: 0 4px 4px rgb(0 0 0 / 0.15);\n")
+  sb.pushStr("  --drop-shadow-xl: 0 9px 7px rgb(0 0 0 / 0.1);\n")
+  sb.pushStr("  --drop-shadow-2xl: 0 25px 25px rgb(0 0 0 / 0.15);\n")
+
+  sb.pushStr("  --text-shadow-2xs: 0px 1px 0px rgb(0 0 0 / 0.15);\n")
+  sb.pushStr("  --text-shadow-xs: 0px 1px 1px rgb(0 0 0 / 0.2);\n")
+  sb.pushStr("  --text-shadow-sm: 0px 1px 0px rgb(0 0 0 / 0.075), 0px 1px 1px rgb(0 0 0 / 0.075), 0px 2px 2px rgb(0 0 0 / 0.075);\n")
+  sb.pushStr("  --text-shadow-md: 0px 1px 1px rgb(0 0 0 / 0.1), 0px 1px 2px rgb(0 0 0 / 0.1), 0px 2px 4px rgb(0 0 0 / 0.1);\n")
+  sb.pushStr("  --text-shadow-lg: 0px 1px 2px rgb(0 0 0 / 0.1), 0px 3px 2px rgb(0 0 0 / 0.1), 0px 4px 8px rgb(0 0 0 / 0.1);\n")
+
+  sb.pushStr("  --ease-in: cubic-bezier(0.4, 0, 1, 1);\n")
+  sb.pushStr("  --ease-out: cubic-bezier(0, 0, 0.2, 1);\n")
+  sb.pushStr("  --ease-in-out: cubic-bezier(0.4, 0, 0.2, 1);\n")
+
+  sb.pushStr("  --animate-spin: spin 1s linear infinite;\n")
+  sb.pushStr("  --animate-ping: ping 1s cubic-bezier(0, 0, 0.2, 1) infinite;\n")
+  sb.pushStr("  --animate-pulse: pulse 2s cubic-bezier(0.4, 0, 0.6, 1) infinite;\n")
+  sb.pushStr("  --animate-bounce: bounce 1s infinite;\n")
+
+  sb.pushStr("  @keyframes spin { to { transform: rotate(360deg); } }\n")
+  sb.pushStr("  @keyframes ping { 75%, 100% { transform: scale(2); opacity: 0; } }\n")
+  sb.pushStr("  @keyframes pulse { 50% { opacity: 0.5; } }\n")
+  sb.pushStr("  @keyframes bounce { 0%, 100% { transform: translateY(-25%); animation-timing-function: cubic-bezier(0.8, 0, 1, 1); } 50% { transform: none; animation-timing-function: cubic-bezier(0, 0, 0.2, 1); } }\n")
+
+  sb.pushStr("  --blur-xs: 4px;\n")
+  sb.pushStr("  --blur-sm: 8px;\n")
+  sb.pushStr("  --blur-md: 12px;\n")
+  sb.pushStr("  --blur-lg: 16px;\n")
+  sb.pushStr("  --blur-xl: 24px;\n")
+  sb.pushStr("  --blur-2xl: 40px;\n")
+  sb.pushStr("  --blur-3xl: 64px;\n")
+
+  sb.pushStr("  --perspective-dramatic: 100px;\n")
+  sb.pushStr("  --perspective-near: 300px;\n")
+  sb.pushStr("  --perspective-normal: 500px;\n")
+  sb.pushStr("  --perspective-midrange: 800px;\n")
+  sb.pushStr("  --perspective-distant: 1200px;\n")
+
+  sb.pushStr("  --aspect-video: 16 / 9;\n")
+
+  sb.pushStr("  --default-transition-duration: 150ms;\n")
+  sb.pushStr("  --default-transition-timing-function: cubic-bezier(0.4, 0, 0.2, 1);\n")
+  sb.pushStr("  --default-font-family: --theme(--font-sans, initial);\n")
+  sb.pushStr("  --default-font-feature-settings: --theme(--font-sans--font-feature-settings, initial);\n")
+  sb.pushStr("  --default-font-variation-settings: --theme(--font-sans--font-variation-settings, initial);\n")
+  sb.pushStr("  --default-mono-font-family: --theme(--font-mono, initial);\n")
+  sb.pushStr("  --default-mono-font-feature-settings: --theme(--font-mono--font-feature-settings, initial);\n")
+  sb.pushStr("  --default-mono-font-variation-settings: --theme(--font-mono--font-variation-settings, initial);\n")
+  sb.pushStr("}\n")
+
+  sb.pushStr("@theme default inline reference {\n")
+  sb.pushStr("  --blur: 8px;\n")
+  sb.pushStr("  --shadow: 0 1px 3px 0 rgb(0 0 0 / 0.1), 0 1px 2px -1px rgb(0 0 0 / 0.1);\n")
+  sb.pushStr("  --shadow-inner: inset 0 2px 4px 0 rgb(0 0 0 / 0.05);\n")
+  sb.pushStr("  --drop-shadow: 0 1px 2px rgb(0 0 0 / 0.1), 0 1px 1px rgb(0 0 0 / 0.06);\n")
+  sb.pushStr("  --radius: 0.25rem;\n")
+  sb.pushStr("  --max-width-prose: 65ch;\n")
+  sb.pushStr("}\n")
+  sb.intoString()
+}
+
+fun defaultPreflightCss(): String {
+  var sb = strBufCap(4096u64)
+  sb.pushStr("*, ::after, ::before, ::backdrop, ::file-selector-button {\n")
+  sb.pushStr("  box-sizing: border-box;\n")
+  sb.pushStr("  margin: 0;\n")
+  sb.pushStr("  padding: 0;\n")
+  sb.pushStr("  border: 0 solid;\n")
+  sb.pushStr("}\n")
+  sb.pushStr("html, :host {\n")
+  sb.pushStr("  line-height: 1.5;\n")
+  sb.pushStr("  -webkit-text-size-adjust: 100%;\n")
+  sb.pushStr("  tab-size: 4;\n")
+  sb.pushStr("  font-family: --theme(--default-font-family, ui-sans-serif, system-ui, sans-serif, \"Apple Color Emoji\", \"Segoe UI Emoji\", \"Segoe UI Symbol\", \"Noto Color Emoji\");\n")
+  sb.pushStr("  font-feature-settings: --theme(--default-font-feature-settings, normal);\n")
+  sb.pushStr("  font-variation-settings: --theme(--default-font-variation-settings, normal);\n")
+  sb.pushStr("  -webkit-tap-highlight-color: transparent;\n")
+  sb.pushStr("}\n")
+  sb.pushStr("hr { height: 0; color: inherit; border-top-width: 1px; }\n")
+  sb.pushStr("abbr:where([title]) { -webkit-text-decoration: underline dotted; text-decoration: underline dotted; }\n")
+  sb.pushStr("h1, h2, h3, h4, h5, h6 { font-size: inherit; font-weight: inherit; }\n")
+  sb.pushStr("a { color: inherit; -webkit-text-decoration: inherit; text-decoration: inherit; }\n")
+  sb.pushStr("b, strong { font-weight: bolder; }\n")
+  sb.pushStr("code, kbd, samp, pre {\n")
+  sb.pushStr("  font-family: --theme(--default-mono-font-family, ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, \"Liberation Mono\", \"Courier New\", monospace);\n")
+  sb.pushStr("  font-feature-settings: --theme(--default-mono-font-feature-settings, normal);\n")
+  sb.pushStr("  font-variation-settings: --theme(--default-mono-font-variation-settings, normal);\n")
+  sb.pushStr("  font-size: 1em;\n")
+  sb.pushStr("}\n")
+  sb.pushStr("small { font-size: 80%; }\n")
+  sb.pushStr("sub, sup { font-size: 75%; line-height: 0; position: relative; vertical-align: baseline; }\n")
+  sb.pushStr("sub { bottom: -0.25em; }\n")
+  sb.pushStr("sup { top: -0.5em; }\n")
+  sb.pushStr("table { text-indent: 0; border-color: inherit; border-collapse: collapse; }\n")
+  sb.pushStr(":-moz-focusring { outline: auto; }\n")
+  sb.pushStr("progress { vertical-align: baseline; }\n")
+  sb.pushStr("summary { display: list-item; }\n")
+  sb.pushStr("ol, ul, menu { list-style: none; }\n")
+  sb.pushStr("img, svg, video, canvas, audio, iframe, embed, object { display: block; vertical-align: middle; }\n")
+  sb.pushStr("img, video { max-width: 100%; height: auto; }\n")
+  sb.pushStr("button, input, select, optgroup, textarea, ::file-selector-button {\n")
+  sb.pushStr("  font: inherit;\n")
+  sb.pushStr("  font-feature-settings: inherit;\n")
+  sb.pushStr("  font-variation-settings: inherit;\n")
+  sb.pushStr("  letter-spacing: inherit;\n")
+  sb.pushStr("  color: inherit;\n")
+  sb.pushStr("  border-radius: 0;\n")
+  sb.pushStr("  background-color: transparent;\n")
+  sb.pushStr("  opacity: 1;\n")
+  sb.pushStr("}\n")
+  sb.pushStr(":where(select:is([multiple], [size])) optgroup { font-weight: bolder; }\n")
+  sb.pushStr(":where(select:is([multiple], [size])) optgroup option { padding-inline-start: 20px; }\n")
+  sb.pushStr("::file-selector-button { margin-inline-end: 4px; }\n")
+  sb.pushStr("::placeholder { opacity: 1; }\n")
+  sb.pushStr("@supports (not (-webkit-appearance: -apple-pay-button)) or (contain-intrinsic-size: 1px) {\n")
+  sb.pushStr("  ::placeholder { color: color-mix(in oklab, currentcolor 50%, transparent); }\n")
+  sb.pushStr("}\n")
+  sb.pushStr("textarea { resize: vertical; }\n")
+  sb.pushStr("::-webkit-search-decoration { -webkit-appearance: none; }\n")
+  sb.pushStr("::-webkit-date-and-time-value { min-height: 1lh; text-align: inherit; }\n")
+  sb.pushStr("::-webkit-datetime-edit { display: inline-flex; }\n")
+  sb.pushStr("::-webkit-datetime-edit-fields-wrapper { padding: 0; }\n")
+  sb.pushStr("::-webkit-datetime-edit, ::-webkit-datetime-edit-year-field, ::-webkit-datetime-edit-month-field, ::-webkit-datetime-edit-day-field, ::-webkit-datetime-edit-hour-field, ::-webkit-datetime-edit-minute-field, ::-webkit-datetime-edit-second-field, ::-webkit-datetime-edit-millisecond-field, ::-webkit-datetime-edit-meridiem-field { padding-block: 0; }\n")
+  sb.pushStr("::-webkit-calendar-picker-indicator { line-height: 1; }\n")
+  sb.pushStr(":-moz-ui-invalid { box-shadow: none; }\n")
+  sb.pushStr("button, input:where([type='button'], [type='reset'], [type='submit']), ::file-selector-button { appearance: button; }\n")
+  sb.pushStr("::-webkit-inner-spin-button, ::-webkit-outer-spin-button { height: auto; }\n")
+  sb.pushStr("[hidden]:where(:not([hidden='until-found'])) { display: none !important; }\n")
+  sb.intoString()
+}
+
+fun defaultTailwindIndexCss(): String {
+  var sb = strBufCap(20480u64)
+  sb.pushStr("@layer theme, base, components, utilities;\n")
+  sb.pushStr("@layer theme {\n")
+  sb.pushStr(defaultThemeCss())
+  sb.pushStr("}\n")
+  sb.pushStr("@layer base {\n")
+  sb.pushStr(defaultPreflightCss())
+  sb.pushStr("}\n")
+  sb.pushStr("@layer utilities {\n")
+  sb.pushStr("  @tailwind utilities;\n")
+  sb.pushStr("}\n")
+  sb.intoString()
+}

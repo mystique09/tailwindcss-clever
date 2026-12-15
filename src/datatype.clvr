@@ -1,0 +1,234 @@
+package tailwindcss
+
+// Full Tailwind CSS v4.1.18 CSS Data-Type Inference (`inferDataType`).
+// Supports all 17 CSS data types, all 30 length units, all 148 CSS named colors,
+// 19 system colors, math functions, gradients, positions, bg-sizes, and vectors.
+
+fun isLengthUnit(u: &String): Bool =
+  inWordList(u, "|cm|mm|Q|in|pc|pt|px|em|ex|ch|rem|lh|rlh|vw|vh|vmin|vmax|vb|vi|svw|svh|lvw|lvh|dvw|dvh|cqw|cqh|cqi|cqb|cqmin|cqmax|")
+
+fun isAngleUnit(u: &String): Bool =
+  inWordList(u, "|deg|rad|grad|turn|")
+
+fun isCssLength(value: &String): Bool {
+  if (hasMathFunction(value)) { return true }
+  val d = parseDimension(value)
+  if (!d.valid) { return false }
+  if (d.unit.len == 0u64) { return d.intVal == 0u64 && d.fracVal == 0u64 }
+  isLengthUnit(d.unit)
+}
+
+fun isCssPercentage(value: &String): Bool {
+  if (hasMathFunction(value)) { return true }
+  val d = parseDimension(value)
+  d.valid && d.unit == "%"
+}
+
+fun isCssAngle(value: &String): Bool {
+  val d = parseDimension(value)
+  d.valid && isAngleUnit(d.unit)
+}
+
+fun isCssNumberOrMath(value: &String): Bool {
+  hasMathFunction(value) || isCssNumber(value)
+}
+
+fun isCssRatio(value: &String): Bool {
+  if (hasMathFunction(value)) { return true }
+  val slash = strFindByte(value, 47u8, 0u64) ?: return false
+  val left = strTrim(strSlice(value, 0u64, slash))
+  val right = strTrim(strSlice(value, slash + 1u64, value.len))
+  isCssNumber(left) && isCssNumber(right)
+}
+
+fun isCssUrl(value: &String): Bool {
+  strStartsWith(value, "url(") && strEndsWith(value, ")")
+}
+
+fun isCssNamedColor(lc: &String): Bool {
+  // Full CSS Color 4 named colors + keywords + system colors
+  if (inWordList(lc, "|transparent|currentcolor|black|white|red|green|blue|yellow|orange|purple|pink|gray|grey|cyan|magenta|silver|maroon|olive|lime|aqua|teal|navy|fuchsia|indigo|violet|gold|coral|salmon|tomato|crimson|brown|tan|beige|ivory|linen|wheat|khaki|plum|orchid|thistle|lavender|azure|snow|honeydew|mintcream|aliceblue|ghostwhite|whitesmoke|seashell|oldlace|floralwhite|antiquewhite|bisque|peachpuff|navajowhite|moccasin|cornsilk|lemonchiffon|papayawhip|blanchedalmond|mistyrose|lavenderblush|gainsboro|lightgray|lightgrey|darkgray|darkgrey|dimgray|dimgrey|slategray|slategrey|lightslategray|lightslategrey|darkslategray|darkslategrey|")) {
+    return true
+  }
+  if (inWordList(lc, "|rebeccapurple|aquamarine|blueviolet|burlywood|cadetblue|chartreuse|chocolate|cornflowerblue|darkblue|darkcyan|darkgoldenrod|darkgreen|darkkhaki|darkmagenta|darkolivegreen|darkorange|darkorchid|darkred|darksalmon|darkseagreen|darkslateblue|darkturquoise|darkviolet|deeppink|deepskyblue|dodgerblue|firebrick|forestgreen|goldenrod|greenyellow|hotpink|indianred|lawngreen|lightblue|lightcoral|lightcyan|lightgoldenrodyellow|lightgreen|lightpink|lightsalmon|lightseagreen|lightskyblue|lightsteelblue|lightyellow|limegreen|mediumaquamarine|mediumblue|mediumorchid|mediumpurple|mediumseagreen|mediumslateblue|mediumspringgreen|mediumturquoise|mediumvioletred|midnightblue|olivedrab|orangered|palegoldenrod|palegreen|paleturquoise|palevioletred|peru|powderblue|rosybrown|royalblue|saddlebrown|sandybrown|seagreen|sienna|skyblue|slateblue|springgreen|steelblue|turquoise|yellowgreen|")) {
+    return true
+  }
+  inWordList(lc, "|canvas|canvastext|linktext|visitedtext|activetext|buttonface|buttontext|buttonborder|field|fieldtext|highlight|highlighttext|selecteditem|selecteditemtext|mark|marktext|graytext|accentcolor|accentcolortext|")
+}
+
+fun isCssColor(value: &String): Bool {
+  if (value.len == 0u64) { return false }
+  if (strByte(value, 0u64) == 35u8) { return true } // '#'
+  val lc = strToLowerAscii(value)
+  if (strStartsWith(lc, "rgb(") || strStartsWith(lc, "rgba(") ||
+      strStartsWith(lc, "hsl(") || strStartsWith(lc, "hsla(") ||
+      strStartsWith(lc, "hwb(") || strStartsWith(lc, "color(") ||
+      strStartsWith(lc, "lab(") || strStartsWith(lc, "lch(") ||
+      strStartsWith(lc, "oklab(") || strStartsWith(lc, "oklch(") ||
+      strStartsWith(lc, "light-dark(") || strStartsWith(lc, "color-mix(")) {
+    return true
+  }
+  isCssNamedColor(lc)
+}
+
+fun isCssPosition(value: &String): Bool {
+  val parts = segment(value, 32u8)
+  var count = 0u64
+  for (i in 0u64 until parts.len) {
+    val p = strTrim(parts[i])
+    if (p.len == 0u64) {
+      // skip empty
+    } else if (strStartsWith(p, "var(")) {
+      // var allowed alongside position tokens
+    } else if (p == "center" || p == "top" || p == "right" || p == "bottom" || p == "left" ||
+               isCssLength(p) || isCssPercentage(p)) {
+      count = count + 1u64
+    } else {
+      return false
+    }
+  }
+  count > 0u64
+}
+
+fun isCssBgSize(value: &String): Bool {
+  val layers = segment(value, 44u8)
+  var validCount = 0u64
+  for (li in 0u64 until layers.len) {
+    val layer = strTrim(layers[li])
+    if (layer == "cover" || layer == "contain") {
+      validCount = validCount + 1u64
+    } else {
+      val toks = segment(layer, 32u8)
+      var nonEmpty = 0u64
+      for (ti in 0u64 until toks.len) {
+        val tok = strTrim(toks[ti])
+        if (tok.len > 0u64) {
+          if (tok == "auto" || isCssLength(tok) || isCssPercentage(tok)) {
+            nonEmpty = nonEmpty + 1u64
+          } else {
+            return false
+          }
+        }
+      }
+      if (nonEmpty == 1u64 || nonEmpty == 2u64) {
+        validCount = validCount + 1u64
+      } else {
+        return false
+      }
+    }
+  }
+  validCount > 0u64
+}
+
+fun isCssLineWidth(value: &String): Bool {
+  val parts = segment(value, 32u8)
+  var count = 0u64
+  for (i in 0u64 until parts.len) {
+    val p = strTrim(parts[i])
+    if (p.len > 0u64) {
+      if (p == "thin" || p == "medium" || p == "thick" || isCssLength(p) || isCssNumberOrMath(p)) {
+        count = count + 1u64
+      } else {
+        return false
+      }
+    }
+  }
+  count > 0u64
+}
+
+fun isCssImage(value: &String): Bool {
+  val layers = segment(value, 44u8)
+  var count = 0u64
+  for (i in 0u64 until layers.len) {
+    val p = strTrim(layers[i])
+    if (p.len == 0u64) {
+      return false
+    } else if (strStartsWith(p, "var(")) {
+      // skip var
+    } else if (isCssUrl(p) ||
+               strStartsWith(p, "linear-gradient(") || strStartsWith(p, "radial-gradient(") ||
+               strStartsWith(p, "conic-gradient(") ||
+               strStartsWith(p, "repeating-linear-gradient(") ||
+               strStartsWith(p, "repeating-radial-gradient(") ||
+               strStartsWith(p, "repeating-conic-gradient(") ||
+               strStartsWith(p, "element(") || strStartsWith(p, "image(") ||
+               strStartsWith(p, "cross-fade(") || strStartsWith(p, "image-set(")) {
+      count = count + 1u64
+    } else {
+      return false
+    }
+  }
+  count > 0u64
+}
+
+fun isCssFamilyName(value: &String): Bool {
+  val parts = segment(value, 44u8)
+  var count = 0u64
+  for (i in 0u64 until parts.len) {
+    val p = strTrim(parts[i])
+    if (p.len == 0u64) { return false }
+    if (!strStartsWith(p, "var(")) {
+      if (isAsciiDigit(strByte(p, 0u64))) { return false }
+      count = count + 1u64
+    }
+  }
+  count > 0u64
+}
+
+fun isCssGenericName(value: &String): Bool {
+  value == "serif" || value == "sans-serif" || value == "monospace" || value == "cursive" ||
+  value == "fantasy" || value == "system-ui" || value == "ui-serif" || value == "ui-sans-serif" ||
+  value == "ui-monospace" || value == "ui-rounded" || value == "math" || value == "emoji" ||
+  value == "fangsong"
+}
+
+fun isCssAbsoluteSize(value: &String): Bool {
+  value == "xx-small" || value == "x-small" || value == "small" || value == "medium" ||
+  value == "large" || value == "x-large" || value == "xx-large" || value == "xxx-large"
+}
+
+fun isCssRelativeSize(value: &String): Bool {
+  value == "larger" || value == "smaller"
+}
+
+fun isCssVector(value: &String): Bool {
+  val parts = strSplitWs(value)
+  if (parts.len != 3u64) { return false }
+  isCssNumber(parts[0]) && isCssNumber(parts[1]) && isCssNumber(parts[2])
+}
+
+fun matchesDataType(value: &String, dt: &String): Bool {
+  if (dt == "color") { return isCssColor(value) }
+  if (dt == "length") { return isCssLength(value) }
+  if (dt == "percentage") { return isCssPercentage(value) }
+  if (dt == "ratio") { return isCssRatio(value) }
+  if (dt == "number") { return isCssNumberOrMath(value) }
+  if (dt == "integer") { return isNonNegInt(value) }
+  if (dt == "url") { return isCssUrl(value) }
+  if (dt == "position") { return isCssPosition(value) }
+  if (dt == "bg-size") { return isCssBgSize(value) }
+  if (dt == "line-width") { return isCssLineWidth(value) }
+  if (dt == "image") { return isCssImage(value) }
+  if (dt == "family-name") { return isCssFamilyName(value) }
+  if (dt == "generic-name") { return isCssGenericName(value) }
+  if (dt == "absolute-size") { return isCssAbsoluteSize(value) }
+  if (dt == "relative-size") { return isCssRelativeSize(value) }
+  if (dt == "angle") { return isCssAngle(value) }
+  if (dt == "vector") { return isCssVector(value) }
+  if (dt == "*") { return true }
+  false
+}
+
+// Given a raw CSS value and a comma-separated list of candidate types (in priority order),
+// returns the first matching data type, or null if none match (or if value starts with `var(`).
+fun inferDataType(value: &String, candidateTypesCsv: &String): String? {
+  if (strStartsWith(value, "var(")) { return null }
+  val types = strSplitByte(candidateTypesCsv, 44u8)
+  for (i in 0u64 until types.len) {
+    val dt = strTrim(types[i])
+    if (matchesDataType(value, dt)) {
+      return dt
+    }
+  }
+  null
+}

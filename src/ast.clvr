@@ -1,0 +1,799 @@
+package tailwindcss
+
+// Arena-allocated CSS AST, Value AST, Tailwind v4 single-pass CSS parser,
+// and pretty / minified CSS printers.
+
+// ---- Context flags ----
+
+const CTX_THEME: U32 = 1u32
+const CTX_REFERENCE: U32 = 2u32
+const CTX_KEYFRAMES: U32 = 4u32
+const CTX_IMPORTANT: U32 = 8u32
+
+// ---- CSS AST ----
+
+@derive(Eq, Show)
+enum NodeKind {
+  Rule,
+  AtRule,
+  Declaration,
+  Comment,
+  AtRoot,
+  Context,
+}
+
+data AstNode(
+  val kind: NodeKind,
+  val name: String,
+  val value: String,
+  val important: Bool,
+  val flags: U32,
+  val children: Buf<U64>,
+)
+
+data AstArena(val nodes: Buf<AstNode>)
+
+fun astArena(): AstArena = AstArena(Buf<AstNode>())
+
+fun AstArena.addRule(&mut this, selector: String, children: Buf<U64>): U64 {
+  val id = this.nodes.len
+  this.nodes.push(AstNode(NodeKind.Rule, selector, "", false, 0u32, children))
+  id
+}
+
+fun AstArena.addAtRule(&mut this, name: String, params: String, children: Buf<U64>): U64 {
+  val id = this.nodes.len
+  this.nodes.push(AstNode(NodeKind.AtRule, name, params, false, 0u32, children))
+  id
+}
+
+fun AstArena.addDecl(&mut this, prop: String, value: String, important: Bool): U64 {
+  val id = this.nodes.len
+  this.nodes.push(AstNode(NodeKind.Declaration, prop, value, important, 0u32, Buf<U64>()))
+  id
+}
+
+fun AstArena.addComment(&mut this, text: String): U64 {
+  val id = this.nodes.len
+  this.nodes.push(AstNode(NodeKind.Comment, "", text, false, 0u32, Buf<U64>()))
+  id
+}
+
+fun AstArena.addAtRoot(&mut this, children: Buf<U64>): U64 {
+  val id = this.nodes.len
+  this.nodes.push(AstNode(NodeKind.AtRoot, "", "", false, 0u32, children))
+  id
+}
+
+fun AstArena.addContext(&mut this, flags: U32, children: Buf<U64>): U64 {
+  val id = this.nodes.len
+  this.nodes.push(AstNode(NodeKind.Context, "", "", false, flags, children))
+  id
+}
+
+fun AstArena.pushChild(&mut this, parentId: U64, childId: U64) {
+  if (parentId < this.nodes.len) {
+    val cur = this.nodes[parentId].share()
+    var kids = cur.children.share()
+    kids.push(childId)
+    this.nodes[parentId] = cur.copy(children = kids)
+  }
+}
+
+fun AstArena.setChildren(&mut this, nodeId: U64, children: Buf<U64>) {
+  if (nodeId < this.nodes.len) {
+    val cur = this.nodes[nodeId].share()
+    this.nodes[nodeId] = cur.copy(children = children)
+  }
+}
+
+fun AstArena.setNodeName(&mut this, nodeId: U64, name: String) {
+  if (nodeId < this.nodes.len) {
+    val cur = this.nodes[nodeId].share()
+    this.nodes[nodeId] = cur.copy(name = name)
+  }
+}
+
+fun AstArena.setNodeValue(&mut this, nodeId: U64, value: String) {
+  if (nodeId < this.nodes.len) {
+    val cur = this.nodes[nodeId].share()
+    this.nodes[nodeId] = cur.copy(value = value)
+  }
+}
+
+fun AstArena.setNodeImportant(&mut this, nodeId: U64, important: Bool) {
+  if (nodeId < this.nodes.len) {
+    val cur = this.nodes[nodeId].share()
+    this.nodes[nodeId] = cur.copy(important = important)
+  }
+}
+
+fun AstArena.cloneNode(&mut this, id: U64, fuel: U64): U64 decreases (fuel) {
+  val orig = this.nodes[id].share()
+  if (fuel == 0u64) {
+    val nid = this.nodes.len
+    this.nodes.push(orig)
+    return nid
+  }
+  var newKids = Buf<U64>()
+  val n = orig.children.len
+  for (i in 0u64 until n) {
+    val cid = orig.children[i]
+    newKids.push(this.cloneNode(cid, fuel - 1u64))
+  }
+  val nid = this.nodes.len
+  this.nodes.push(AstNode(orig.kind, orig.name.share(), orig.value.share(), orig.important, orig.flags, newKids))
+  nid
+}
+
+fun AstArena.cloneList(&mut this, ids: &Buf<U64>): Buf<U64> {
+  var out = Buf<U64>()
+  for (i in 0u64 until ids.len) {
+    out.push(this.cloneNode(ids[i], 64u64))
+  }
+  out
+}
+
+// Helper: build `@property <name> { syntax: "<syntax>"; inherits: false; [initial-value: <init>;] }`
+fun AstArena.addPropertyAtRule(&mut this, name: String, initVal: String?, syntax: String?): U64 {
+  var body = Buf<U64>()
+  val synVal = if (syntax != null) {
+    val s = syntax
+    "\"${s}\""
+  } else { "\"*\"" }
+  body.push(this.addDecl("syntax", synVal, false))
+  body.push(this.addDecl("inherits", "false", false))
+  if (initVal != null) {
+    val iv = initVal
+    body.push(this.addDecl("initial-value", iv, false))
+  }
+  this.addAtRule("@property", name, body)
+}
+
+// Wrap one `@property` declaration inside `@at-root`
+fun AstArena.addAtRootProperty(&mut this, name: String, initVal: String?, syntax: String?): U64 {
+  var kids = Buf<U64>()
+  kids.push(this.addPropertyAtRule(name, initVal, syntax))
+  this.addAtRoot(kids)
+}
+
+// Create a rule or at-rule from a header string (starting with '@' -> AtRule, else Rule)
+fun parseAtRuleHeader(header: &String): (String, String) {
+  val b = header.utf8
+  val n = b.len
+  var splitAt = n
+  var i = 1u64
+  while (i < n) decreases (n - i) {
+    val c = b[i]
+    if (c == 32u8 || c == 9u8 || c == 40u8) {
+      splitAt = i
+      break
+    }
+    i = i + 1u64
+  }
+  val name = strTrim(strSlice(header, 0u64, splitAt))
+  val params = strTrim(strSlice(header, splitAt, n))
+  (name, params)
+}
+
+fun AstArena.addRuleOrAtRule(&mut this, header: &String, children: Buf<U64>): U64 {
+  val trimmed = strTrim(header)
+  if (trimmed.len > 0u64 && strByte(trimmed, 0u64) == 64u8) {
+    val (name, params) = parseAtRuleHeader(trimmed)
+    this.addAtRule(name, params, children)
+  } else {
+    this.addRule(trimmed, children)
+  }
+}
+
+// ---- CSS Value AST Parser (Tailwind `B` / `Z` / `st`) ----
+
+@derive(Eq, Show)
+enum ValKind {
+  Word,
+  Func,
+  Sep,
+}
+
+data ValNode(
+  val kind: ValKind,
+  val value: String,
+  val children: Buf<U64>,
+)
+
+data ValArena(val nodes: Buf<ValNode>)
+
+fun valArena(): ValArena = ValArena(Buf<ValNode>())
+
+fun ValArena.addNode(&mut this, kind: ValKind, value: String): U64 {
+  val id = this.nodes.len
+  this.nodes.push(ValNode(kind, value, Buf<U64>()))
+  id
+}
+
+fun ValArena.pushChild(&mut this, parentId: U64, childId: U64) {
+  val cur = this.nodes[parentId].share()
+  var kids = cur.children.share()
+  kids.push(childId)
+  this.nodes[parentId] = cur.copy(children = kids)
+}
+
+private inline fun isValSepByte(c: U8): Bool =
+  c == 58u8 || c == 44u8 || c == 61u8 || c == 62u8 || c == 60u8 ||
+  c == 10u8 || c == 32u8 || c == 9u8
+
+fun parseCssValue(va: &mut ValArena, input: &String): Buf<U64> {
+  val cleaned = strReplaceAll(input, "\r\n", "\n")
+  val b = cleaned.utf8
+  val n = b.len
+  var root = Buf<U64>()
+  var stack = Buf<U64>()
+  var buf = strBuf()
+  var i = 0u64
+
+  while (i < n) decreases (n - i) {
+    val c = b[i]
+    if (c == 92u8) { // '\'
+      buf.pushByte(c)
+      if (i + 1u64 < n) {
+        buf.pushByte(b[i + 1u64])
+        i = i + 2u64
+      } else {
+        i = i + 1u64
+      }
+    } else if (c == 47u8) { // '/'
+      if (!buf.isEmpty()) {
+        val wid = va.addNode(ValKind.Word, buf.intoString())
+        buf = strBuf()
+        if (stack.len > 0u64) { va.pushChild(stack[stack.len - 1u64], wid) } else { root.push(wid) }
+      }
+      val sid = va.addNode(ValKind.Word, "/")
+      if (stack.len > 0u64) { va.pushChild(stack[stack.len - 1u64], sid) } else { root.push(sid) }
+      i = i + 1u64
+    } else if (isValSepByte(c)) {
+      if (!buf.isEmpty()) {
+        val wid = va.addNode(ValKind.Word, buf.intoString())
+        buf = strBuf()
+        if (stack.len > 0u64) { va.pushChild(stack[stack.len - 1u64], wid) } else { root.push(wid) }
+      }
+      val start = i
+      i = i + 1u64
+      while (i < n && isValSepByte(b[i])) decreases (n - i) {
+        i = i + 1u64
+      }
+      val sid = va.addNode(ValKind.Sep, strSlice(cleaned, start, i))
+      if (stack.len > 0u64) { va.pushChild(stack[stack.len - 1u64], sid) } else { root.push(sid) }
+    } else if (c == 39u8 || c == 34u8) { // quotes
+      val q = c
+      buf.pushByte(c)
+      i = i + 1u64
+      while (i < n) decreases (n - i) {
+        val qc = b[i]
+        buf.pushByte(qc)
+        if (qc == 92u8 && i + 1u64 < n) {
+          buf.pushByte(b[i + 1u64])
+          i = i + 2u64
+        } else if (qc == q) {
+          i = i + 1u64
+          break
+        } else {
+          i = i + 1u64
+        }
+      }
+    } else if (c == 40u8) { // '('
+      val fnName = buf.intoString()
+      buf = strBuf()
+      val fid = va.addNode(ValKind.Func, fnName)
+      if (stack.len > 0u64) { va.pushChild(stack[stack.len - 1u64], fid) } else { root.push(fid) }
+      stack.push(fid)
+      i = i + 1u64
+    } else if (c == 41u8) { // ')'
+      val popped = stack.pop()
+      if (!buf.isEmpty()) {
+        val wid = va.addNode(ValKind.Word, buf.intoString())
+        buf = strBuf()
+        if (popped != null) { va.pushChild(popped, wid) } else { root.push(wid) }
+      }
+      i = i + 1u64
+    } else {
+      buf.pushByte(c)
+      i = i + 1u64
+    }
+  }
+  if (!buf.isEmpty()) {
+    val wid = va.addNode(ValKind.Word, buf.intoString())
+    if (stack.len > 0u64) { va.pushChild(stack[stack.len - 1u64], wid) } else { root.push(wid) }
+  }
+  root
+}
+
+private fun valNodeToCss(va: &ValArena, id: U64, out: &mut StrBuf, fuel: U64) decreases (fuel) {
+  val node = va.nodes[id].share()
+  when (node.kind) {
+    ValKind.Word -> out.pushStr(node.value)
+    ValKind.Sep -> out.pushStr(node.value)
+    ValKind.Func -> {
+      out.pushStr(node.value)
+      out.pushByte(40u8)
+      if (fuel > 0u64) {
+        for (i in 0u64 until node.children.len) {
+          valNodeToCss(va, node.children[i], out, fuel - 1u64)
+        }
+      }
+      out.pushByte(41u8)
+    }
+  }
+}
+
+fun valListToCss(va: &ValArena, ids: &Buf<U64>): String {
+  var out = strBuf()
+  for (i in 0u64 until ids.len) {
+    valNodeToCss(va, ids[i], out, 64u64)
+  }
+  out.intoString()
+}
+
+private fun collectVarNamesFromNode(va: &ValArena, id: U64, out: &mut Buf<String>, inVar: Bool, fuel: U64) decreases (fuel) {
+  if (fuel == 0u64) { return }
+  val node = va.nodes[id].share()
+  when (node.kind) {
+    ValKind.Word -> {
+      if (inVar && strStartsWith(node.value, "--")) {
+        out.push(node.value.share())
+      }
+    }
+    ValKind.Sep -> {}
+    ValKind.Func -> {
+      val nextInVar = inVar || node.value == "var"
+      for (i in 0u64 until node.children.len) {
+        collectVarNamesFromNode(va, node.children[i], out, nextInVar, fuel - 1u64)
+      }
+    }
+  }
+}
+
+// Extract all `--*` variable names appearing inside `var(...)` calls (Tailwind `st`).
+fun extractVarNames(input: &String): Buf<String> {
+  var out = Buf<String>()
+  if (!strContains(input, "var(")) { return out }
+  var va = valArena()
+  val root = parseCssValue(va, input)
+  for (i in 0u64 until root.len) {
+    collectVarNamesFromNode(va, root[i], out, false, 64u64)
+  }
+  out
+}
+
+// ---- Single-Pass CSS Parser (Tailwind `$e`) ----
+
+private fun parseDeclarationStr(arena: &mut AstArena, raw: &String, colonHint: U64?): U64? {
+  val colon = colonHint ?: strFindByte(raw, 58u8, 0u64) ?: return null
+  val prop = strTrim(strSlice(raw, 0u64, colon))
+  if (prop.len == 0u64) { return null }
+  val valRaw = strSlice(raw, colon + 1u64, raw.len)
+  val impIdx = strFind(valRaw, "!important", 0u64)
+  if (impIdx != null) {
+    val imp = impIdx
+    val valStr = strTrim(strSlice(valRaw, 0u64, imp))
+    return arena.addDecl(prop, valStr, true)
+  }
+  arena.addDecl(prop, strTrim(valRaw), false)
+}
+
+private fun scanCssString(b: &Bytes, start: U64, quote: U8): Result<U64, String> {
+  val n = b.len
+  var i = start + 1u64
+  while (i < n) decreases (n - i) {
+    val c = b[i]
+    if (c == 92u8) {
+      i = if (i + 2u64 <= n) { i + 2u64 } else { n }
+    } else if (c == quote) {
+      return Ok(i)
+    } else if (c == 10u8 || (c == 13u8 && i + 1u64 < n && b[i + 1u64] == 10u8)) {
+      return Err("Unterminated string literal in CSS")
+    } else {
+      i = i + 1u64
+    }
+  }
+  Ok(start)
+}
+
+private fun pushAstNode(arena: &mut AstArena, root: &mut Buf<U64>, stack: &Buf<U64>, id: U64) {
+  if (stack.len > 0u64) {
+    arena.pushChild(stack[stack.len - 1u64], id)
+  } else {
+    root.push(id)
+  }
+}
+
+fun parseCss(arena: &mut AstArena, inputRaw: &String): Result<Buf<U64>, String> {
+  // Strip UTF-8 BOM if present
+  val input = if (inputRaw.len >= 3u64 && strByte(inputRaw, 0u64) == 0xefu8 &&
+                  strByte(inputRaw, 1u64) == 0xbbu8 && strByte(inputRaw, 2u64) == 0xbfu8) {
+    strSlice(inputRaw, 3u64, inputRaw.len)
+  } else {
+    inputRaw.share()
+  }
+  val b = input.utf8
+  val n = b.len
+  var root = Buf<U64>()
+  var licenseComments = Buf<U64>()
+  var nodeStack = Buf<U64>()
+  var closingStack = Bytes()
+  var buf = strBuf()
+  var i = 0u64
+
+  while (i < n) decreases (n - i) {
+    val c = b[i]
+    val topClose = if (closingStack.len > 0u64) { closingStack[closingStack.len - 1u64] } else { 0u8 }
+
+    if (c == 13u8 && i + 1u64 < n && b[i + 1u64] == 10u8) {
+      // Skip CR in CRLF
+      i = i + 1u64
+    } else if (c == 92u8) { // '\' escape
+      buf.pushByte(c)
+      if (i + 1u64 < n) {
+        buf.pushByte(b[i + 1u64])
+        i = i + 2u64
+      } else {
+        i = i + 1u64
+      }
+    } else if (c == 47u8 && i + 1u64 < n && b[i + 1u64] == 42u8) { // /* comment */
+      val start = i
+      var j = i + 2u64
+      var endPos = n
+      while (j < n) decreases (n - j) {
+        if (b[j] == 92u8) {
+          j = if (j + 2u64 <= n) { j + 2u64 } else { n }
+        } else if (b[j] == 42u8 && j + 1u64 < n && b[j + 1u64] == 47u8) {
+          endPos = j + 2u64
+          break
+        } else {
+          j = j + 1u64
+        }
+      }
+      if (endPos >= start + 5u64 && b[start + 2u64] == 33u8) { // /*! license comment */
+        val body = strSlice(input, start + 2u64, endPos - 2u64)
+        licenseComments.push(arena.addComment(body))
+      }
+      i = endPos
+    } else if (c == 39u8 || c == 34u8) { // '...' or "..."
+      val endIdx = scanCssString(b, i, c)?
+      buf.pushBytesSlice(b, i, endIdx + 1u64)
+      i = endIdx + 1u64
+    } else if ((c == 32u8 || c == 10u8 || c == 9u8) && i + 1u64 < n &&
+               (b[i + 1u64] == 32u8 || b[i + 1u64] == 10u8 || b[i + 1u64] == 9u8 ||
+                (b[i + 1u64] == 13u8 && i + 2u64 < n && b[i + 2u64] == 10u8))) {
+      // Collapse consecutive whitespace
+      i = i + 1u64
+    } else if (c == 10u8) {
+      if (!buf.isEmpty()) {
+        val last = buf.bytes[buf.len() - 1u64]
+        if (last != 32u8 && last != 10u8 && last != 9u8) {
+          buf.pushByte(32u8)
+        }
+      }
+      i = i + 1u64
+    } else if (c == 45u8 && i + 1u64 < n && b[i + 1u64] == 45u8 && buf.isEmpty()) {
+      // Custom property `--foo: <balanced tokens>`
+      val propStart = i
+      var customStack = Bytes()
+      var colonOff: U64? = null
+      var j = i + 2u64
+      var declEnd = n
+      var nextI = n
+      while (j < n) decreases (n - j) {
+        val ch = b[j]
+        if (ch == 92u8) {
+          j = if (j + 2u64 <= n) { j + 2u64 } else { n }
+        } else if (ch == 39u8 || ch == 34u8) {
+          val eIdx = scanCssString(b, j, ch)?
+          j = eIdx + 1u64
+        } else if (ch == 47u8 && j + 1u64 < n && b[j + 1u64] == 42u8) {
+          var k = j + 2u64
+          while (k < n) decreases (n - k) {
+            if (b[k] == 92u8) { k = if (k + 2u64 <= n) { k + 2u64 } else { n } }
+            else if (b[k] == 42u8 && k + 1u64 < n && b[k + 1u64] == 47u8) { k = k + 2u64; break }
+            else { k = k + 1u64 }
+          }
+          j = k
+        } else if (colonOff == null && ch == 58u8) {
+          colonOff = j - propStart
+          j = j + 1u64
+        } else if (ch == 59u8 && customStack.len == 0u64) {
+          declEnd = j
+          nextI = j + 1u64
+          break
+        } else if (ch == 40u8) {
+          customStack.push(41u8)
+          j = j + 1u64
+        } else if (ch == 91u8) {
+          customStack.push(93u8)
+          j = j + 1u64
+        } else if (ch == 123u8) {
+          customStack.push(125u8)
+          j = j + 1u64
+        } else if (ch == 125u8 && customStack.len == 0u64) {
+          declEnd = j
+          nextI = j
+          break
+        } else if ((ch == 41u8 || ch == 93u8 || ch == 125u8) && customStack.len > 0u64) {
+          if (customStack[customStack.len - 1u64] == ch) {
+            val _ = customStack.pop()
+          }
+          j = j + 1u64
+        } else {
+          j = j + 1u64
+        }
+      }
+      // Strip inline comments inside the custom property slice
+      val rawCustom = stripCssComments(strSlice(input, propStart, declEnd))
+      val declId = parseDeclarationStr(arena, rawCustom, null)
+      if (declId == null) {
+        return Err("Invalid custom property, expected a value: ${rawCustom}")
+      }
+      pushAstNode(arena, root, nodeStack, declId)
+      i = nextI
+    } else if (c == 59u8 && !buf.isEmpty() && buf.bytes[0] == 64u8 && topClose != 41u8) {
+      // Bodyless @-rule ending with ';'
+      val rawAt = buf.intoString()
+      buf = strBuf()
+      val (atName, atParams) = parseAtRuleHeader(rawAt)
+      val aid = arena.addAtRule(atName, atParams, Buf<U64>())
+      pushAstNode(arena, root, nodeStack, aid)
+      i = i + 1u64
+    } else if (c == 59u8 && topClose != 41u8) {
+      // Standard declaration ending with ';'
+      val rawDecl = buf.intoString()
+      buf = strBuf()
+      val trimmed = strTrim(rawDecl)
+      if (trimmed.len > 0u64) {
+        val declId = parseDeclarationStr(arena, trimmed, null)
+        if (declId == null) {
+          return Err("Invalid declaration: `${trimmed}`")
+        }
+        pushAstNode(arena, root, nodeStack, declId)
+      }
+      i = i + 1u64
+    } else if (c == 123u8 && topClose != 41u8) {
+      // Start of rule or @-rule block '{'
+      closingStack.push(125u8)
+      val header = strTrim(buf.intoString())
+      buf = strBuf()
+      val rid = arena.addRuleOrAtRule(header, Buf<U64>())
+      pushAstNode(arena, root, nodeStack, rid)
+      nodeStack.push(rid)
+      i = i + 1u64
+    } else if (c == 125u8 && topClose != 41u8) {
+      // End of rule or @-rule block '}'
+      if (closingStack.len == 0u64) {
+        return Err("Missing opening {")
+      }
+      val _p1 = closingStack.pop()
+      val trailing = strTrim(buf.intoString())
+      buf = strBuf()
+      if (trailing.len > 0u64) {
+        if (strByte(trailing, 0u64) == 64u8) {
+          val (atName, atParams) = parseAtRuleHeader(trailing)
+          val aid = arena.addAtRule(atName, atParams, Buf<U64>())
+          pushAstNode(arena, root, nodeStack, aid)
+        } else if (nodeStack.len > 0u64) {
+          val declId = parseDeclarationStr(arena, trailing, null)
+          if (declId == null) {
+            return Err("Invalid declaration: `${trailing}`")
+          }
+          pushAstNode(arena, root, nodeStack, declId)
+        }
+      }
+      val _p2 = nodeStack.pop()
+      i = i + 1u64
+    } else if (c == 40u8) {
+      closingStack.push(41u8)
+      buf.pushByte(40u8)
+      i = i + 1u64
+    } else if (c == 41u8) {
+      if (topClose != 41u8) {
+        return Err("Missing opening (")
+      }
+      val _ = closingStack.pop()
+      buf.pushByte(41u8)
+      i = i + 1u64
+    } else {
+      if (buf.isEmpty() && (c == 32u8 || c == 10u8 || c == 9u8)) {
+        i = i + 1u64
+      } else {
+        buf.pushByte(c)
+        i = i + 1u64
+      }
+    }
+  }
+
+  val leftover = strTrim(buf.intoString())
+  if (leftover.len > 0u64 && strByte(leftover, 0u64) == 64u8) {
+    val (atName, atParams) = parseAtRuleHeader(leftover)
+    val aid = arena.addAtRule(atName, atParams, Buf<U64>())
+    pushAstNode(arena, root, nodeStack, aid)
+  }
+
+  if (closingStack.len > 0u64 && nodeStack.len > 0u64) {
+    val openNode = arena.nodes[nodeStack[nodeStack.len - 1u64]].share()
+    return Err("Missing closing } at ${openNode.name}")
+  }
+
+  if (licenseComments.len > 0u64) {
+    var combined = Buf<U64>()
+    for (ci in 0u64 until licenseComments.len) { combined.push(licenseComments[ci]) }
+    for (ri in 0u64 until root.len) { combined.push(root[ri]) }
+    return Ok(combined)
+  }
+  Ok(root)
+}
+
+private fun stripCssComments(s: &String): String {
+  if (!strContains(s, "/*")) { return s.share() }
+  val b = s.utf8
+  val n = b.len
+  var out = strBufCap(n)
+  var i = 0u64
+  while (i < n) decreases (n - i) {
+    val c = b[i]
+    if (c == 39u8 || c == 34u8) {
+      val q = c
+      out.pushByte(c)
+      i = i + 1u64
+      while (i < n) decreases (n - i) {
+        out.pushByte(b[i])
+        if (b[i] == 92u8 && i + 1u64 < n) {
+          out.pushByte(b[i + 1u64])
+          i = i + 2u64
+        } else if (b[i] == q) {
+          i = i + 1u64
+          break
+        } else {
+          i = i + 1u64
+        }
+      }
+    } else if (c == 47u8 && i + 1u64 < n && b[i + 1u64] == 42u8) {
+      i = i + 2u64
+      while (i < n) decreases (n - i) {
+        if (b[i] == 42u8 && i + 1u64 < n && b[i + 1u64] == 47u8) {
+          i = i + 2u64
+          break
+        }
+        i = i + 1u64
+      }
+    } else {
+      out.pushByte(c)
+      i = i + 1u64
+    }
+  }
+  out.intoString()
+}
+
+// ---- CSS Pretty Printer & Minifier (Tailwind `re`) ----
+
+private fun printNodePretty(arena: &AstArena, id: U64, depth: U64, out: &mut StrBuf, fuel: U64) decreases (fuel) {
+  if (fuel == 0u64 || id >= arena.nodes.len) { return }
+  val node = arena.nodes[id].share()
+  when (node.kind) {
+    NodeKind.Declaration -> {
+      out.pushRepeat("  ", depth)
+      out.pushStr(node.name)
+      out.pushStr(": ")
+      out.pushStr(node.value)
+      if (node.important) { out.pushStr(" !important") }
+      out.pushStr(";\n")
+    }
+    NodeKind.Rule -> {
+      out.pushRepeat("  ", depth)
+      out.pushStr(node.name)
+      out.pushStr(" {\n")
+      for (i in 0u64 until node.children.len) {
+        printNodePretty(arena, node.children[i], depth + 1u64, out, fuel - 1u64)
+      }
+      out.pushRepeat("  ", depth)
+      out.pushStr("}\n")
+    }
+    NodeKind.AtRule -> {
+      out.pushRepeat("  ", depth)
+      if (node.children.len == 0u64) {
+        out.pushStr(node.name)
+        if (node.value.len > 0u64) {
+          out.pushByte(32u8)
+          out.pushStr(node.value)
+        }
+        out.pushStr(";\n")
+      } else {
+        out.pushStr(node.name)
+        if (node.value.len > 0u64) {
+          out.pushByte(32u8)
+          out.pushStr(node.value)
+        }
+        out.pushStr(" {\n")
+        for (i in 0u64 until node.children.len) {
+          printNodePretty(arena, node.children[i], depth + 1u64, out, fuel - 1u64)
+        }
+        out.pushRepeat("  ", depth)
+        out.pushStr("}\n")
+      }
+    }
+    NodeKind.Comment -> {
+      out.pushRepeat("  ", depth)
+      out.pushStr("/*")
+      out.pushStr(node.value)
+      out.pushStr("*/\n")
+    }
+    NodeKind.AtRoot -> {}
+    NodeKind.Context -> {}
+  }
+}
+
+fun printCss(arena: &AstArena, roots: &Buf<U64>): String {
+  var out = strBufCap(4096u64)
+  for (i in 0u64 until roots.len) {
+    printNodePretty(arena, roots[i], 0u64, out, 64u64)
+  }
+  out.intoString()
+}
+
+private fun printNodeMini(arena: &AstArena, id: U64, isLastDecl: Bool, out: &mut StrBuf, fuel: U64) decreases (fuel) {
+  if (fuel == 0u64 || id >= arena.nodes.len) { return }
+  val node = arena.nodes[id].share()
+  when (node.kind) {
+    NodeKind.Declaration -> {
+      out.pushStr(node.name)
+      out.pushByte(58u8)
+      out.pushStr(node.value)
+      if (node.important) { out.pushStr("!important") }
+      if (!isLastDecl) { out.pushByte(59u8) }
+    }
+    NodeKind.Rule -> {
+      out.pushStr(node.name)
+      out.pushByte(123u8)
+      val n = node.children.len
+      for (i in 0u64 until n) {
+        val last = i + 1u64 == n
+        printNodeMini(arena, node.children[i], last, out, fuel - 1u64)
+      }
+      out.pushByte(125u8)
+    }
+    NodeKind.AtRule -> {
+      if (node.children.len == 0u64) {
+        out.pushStr(node.name)
+        if (node.value.len > 0u64) {
+          out.pushByte(32u8)
+          out.pushStr(node.value)
+        }
+        out.pushByte(59u8)
+      } else {
+        out.pushStr(node.name)
+        if (node.value.len > 0u64) {
+          out.pushByte(32u8)
+          out.pushStr(node.value)
+        }
+        out.pushByte(123u8)
+        val n = node.children.len
+        for (i in 0u64 until n) {
+          val last = i + 1u64 == n
+          printNodeMini(arena, node.children[i], last, out, fuel - 1u64)
+        }
+        out.pushByte(125u8)
+      }
+    }
+    NodeKind.Comment -> {
+      out.pushStr("/*")
+      out.pushStr(node.value)
+      out.pushStr("*/")
+    }
+    NodeKind.AtRoot -> {}
+    NodeKind.Context -> {}
+  }
+}
+
+fun printCssMinified(arena: &AstArena, roots: &Buf<U64>): String {
+  var out = strBufCap(4096u64)
+  for (i in 0u64 until roots.len) {
+    printNodeMini(arena, roots[i], false, out, 64u64)
+  }
+  out.intoString()
+}
