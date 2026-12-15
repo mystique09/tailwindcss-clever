@@ -284,8 +284,125 @@ export fun twRunSelfTests(outReport: &mut Buf<U8>): U64 {
   assertContains("minify flex", mini, ".flex{display:flex}", fails, report)
   assertNotContains("minify no newline", mini, "\n", fails, report)
 
+  // 6b. O(1) StrIndex builtin utility lookup parity check
+  val sIdx = buildBuiltinStaticIndex()
+  val fIdx = buildBuiltinFuncIndex()
+  if (sIdx.meta[0] < 600u64 || fIdx.meta[0] < 200u64) {
+    fails = fails + 1u64
+    report.pushStr("FAIL [fast-lookup]: unexpected builtin index size\n")
+  }
+  for (i in 0u64 until sIdx.states.len) {
+    if (sIdx.states[i] == 1u8) {
+      val k = sIdx.keys[i].share()
+      val tag = sIdx.vals[i]
+      val expTag =
+        (if (isLayoutStaticUtility(k)) { UTIL_MOD_LAYOUT } else { 0u64 }) |
+        (if (isVisualStaticUtility(k)) { UTIL_MOD_VISUAL } else { 0u64 }) |
+        (if (isEffectsStaticUtility(k)) { UTIL_MOD_EFFECTS } else { 0u64 })
+      if (!isBuiltinStaticUtility(k) || tag != expTag) {
+        fails = fails + 1u64
+        report.pushStr("FAIL [fast-lookup static]: mismatch on `")
+        report.pushStr(k)
+        report.pushStr("`\n")
+      }
+    }
+  }
+  for (i in 0u64 until fIdx.states.len) {
+    if (fIdx.states[i] == 1u8) {
+      val k = fIdx.keys[i].share()
+      val tag = fIdx.vals[i]
+      val expTag =
+        (if (isLayoutFunctionalUtility(k)) { UTIL_MOD_LAYOUT } else { 0u64 }) |
+        (if (isVisualFunctionalUtility(k)) { UTIL_MOD_VISUAL } else { 0u64 }) |
+        (if (isEffectsFunctionalUtility(k)) { UTIL_MOD_EFFECTS } else { 0u64 })
+      if (!isBuiltinFunctionalUtility(k) || tag != expTag) {
+        fails = fails + 1u64
+        report.pushStr("FAIL [fast-lookup func]: mismatch on `")
+        report.pushStr(k)
+        report.pushStr("`\n")
+      }
+    }
+  }
+  val probeStr = "|flex|inset-auto|-inset-auto|-inset-full|m-auto|-m-auto|-m-px|p-px|-p-px|size-dvh|min-h-lh|max-w-auto|w-lh|bg-blend-multiply|bg-blend-plus-darker|mix-blend-plus-darker|cursor-zoom-out|cursor-bogus|-scroll-m-px|-scroll-p-px|scroll-p-px|async|struct|Option|Result|bg|text|-translate-x|mask-b-from|not-a-util|"
+  val pb = probeStr.utf8
+  var pi = 0u64
+  while (pi < pb.len) decreases (pb.len - pi) {
+    if (pb[pi] == 124u8) {
+      pi = pi + 1u64
+    } else {
+      var pj = pi
+      while (pj < pb.len && pb[pj] != 124u8) decreases (pb.len - pj) { pj = pj + 1u64 }
+      val tok = strSlice(probeStr, pi, pj)
+      if (mapU64Contains(sIdx, tok) != isBuiltinStaticUtility(tok)) {
+        fails = fails + 1u64
+        report.pushStr("FAIL [fast-lookup probe static]: ")
+        report.pushStr(tok)
+        report.pushStr("\n")
+      }
+      if (mapU64Contains(fIdx, tok) != isBuiltinFunctionalUtility(tok)) {
+        fails = fails + 1u64
+        report.pushStr("FAIL [fast-lookup probe func]: ")
+        report.pushStr(tok)
+        report.pushStr("\n")
+      }
+      pi = pj
+    }
+  }
+  if (mapU64Contains(sIdx, "") || mapU64Contains(sIdx, "flex|grid") || mapU64Contains(fIdx, "") || mapU64Contains(fIdx, "p|m")) {
+    fails = fails + 1u64
+    report.pushStr("FAIL [fast-lookup edge]: empty or pipe matched\n")
+  }
+
+  // 7. Browser lowering & optimization (`FLAG_OPTIMIZE` and `FLAG_OPTIMIZE | FLAG_MINIFY`)
+  val optHtml = "hover:bg-blue-500 md:flex md:p-4 max-md:hidden select-none backdrop-blur-sm mask-b-from-50% p-[0.25rem] bg-[#ffffff]"
+  val optOut = compileOk(varCss, optHtml, FLAG_OPTIMIZE | FLAG_NO_LICENSE | FLAG_NO_POLYFILLS, "optimize", fails, report)
+
+  // Nesting flattening
+  assertContains("opt hover flattened", optOut, ".hover\\:bg-blue-500:hover", fails, report)
+  assertContains("opt hover media", optOut, "@media (hover: hover)", fails, report)
+  assertBefore("opt hover media wraps rule", optOut, "@media (hover: hover)", ".hover\\:bg-blue-500:hover", fails, report)
+  assertNotContains("opt no leftover &:hover", optOut, "&:hover", fails, report)
+
+  // Media query range lowering
+  assertContains("opt md min-width", optOut, "@media (min-width: 48rem)", fails, report)
+  assertNotContains("opt no width >=", optOut, "(width >=", fails, report)
+  assertContains("opt max-md not all", optOut, "@media not all and (min-width: 48rem)", fails, report)
+  assertNotContains("opt no width <", optOut, "(width <", fails, report)
+
+  // Vendor prefixing
+  assertContains("opt webkit user-select", optOut, "-webkit-user-select: none;", fails, report)
+  assertBefore("opt user-select prefix before std", optOut, "-webkit-user-select: none;", "user-select: none;", fails, report)
+  assertContains("opt webkit backdrop-filter", optOut, "-webkit-backdrop-filter:", fails, report)
+  assertContains("opt webkit mask-composite", optOut, "-webkit-mask-composite: source-in;", fails, report)
+  assertContains("opt webkit mask-image", optOut, "-webkit-mask-image:", fails, report)
+
+  // Adjacent @media merging (`md:flex` and `md:p-4` merged into one `@media (min-width: 48rem)` block)
+  assertContains("opt md:flex present", optOut, ".md\\:flex", fails, report)
+  assertContains("opt md:p-4 present", optOut, ".md\\:p-4", fails, report)
+  val mdFirst = strFind(optOut, "@media (min-width: 48rem)", 0u64)
+  if (mdFirst == null) {
+    fails = fails + 1u64
+    report.pushStr("FAIL [opt md merge]: missing @media (min-width: 48rem)\n")
+  } else {
+    val mdSecond = strFind(optOut, "@media (min-width: 48rem)", mdFirst + 1u64)
+    if (mdSecond != null) {
+      fails = fails + 1u64
+      report.pushStr("FAIL [opt md merge]: expected adjacent @media (min-width: 48rem) blocks to merge into one\n")
+    }
+  }
+
+  // Combined FLAG_OPTIMIZE | FLAG_MINIFY
+  val optMini = compileOk(varCss, optHtml, FLAG_OPTIMIZE | FLAG_MINIFY | FLAG_NO_LICENSE | FLAG_NO_POLYFILLS, "optimize-minify", fails, report)
+  assertNotContains("opt+min no newline", optMini, "\n", fails, report)
+  assertContains("opt+min hover flattened", optMini, "@media (hover: hover){.hover\\:bg-blue-500:hover{", fails, report)
+  assertContains("opt+min md merged", optMini, "@media (min-width: 48rem){.md\\:flex{display:flex}.md\\:p-4{", fails, report)
+  assertContains("opt+min max-md lowered", optMini, "@media not all and (min-width: 48rem){.max-md\\:hidden{display:none}}", fails, report)
+  assertContains("opt+min vendor prefix", optMini, "-webkit-user-select:none;user-select:none", fails, report)
+  assertContains("opt+min leading zero stripped", optMini, "padding:.25rem", fails, report)
+  assertContains("opt+min hex shortened", optMini, "background-color:#fff", fails, report)
+
   if (fails == 0u64) {
-    report.pushStr("ALL SELF-TESTS PASSED (65+ assertions across all compiler stages)\n")
+    report.pushStr("ALL SELF-TESTS PASSED (85+ assertions across all compiler stages)\n")
   }
   outReport.append(report.intoString().utf8)
   fails

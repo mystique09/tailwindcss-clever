@@ -374,6 +374,170 @@ fun formatDropShadowList(resolved: &String): String {
   strJoin(parts, " ")
 }
 
+// ---- O(1) Prebuilt Built-in Utility Index Tables ----
+
+const UTIL_MOD_LAYOUT: U64 = 1u64
+const UTIL_MOD_VISUAL: U64 = 2u64
+const UTIL_MOD_EFFECTS: U64 = 4u64
+
+private fun strIndexCapPow2(cap: U64): StrIndex {
+  var keys = Buf<String>()
+  var vals = Buf<U64>()
+  var states = Bytes.zeros(cap)
+  for (i in 0u64 until cap) {
+    keys.push("")
+    vals.push(0u64)
+  }
+  var meta = Buf<U64>()
+  meta.push(0u64)
+  meta.push(0u64)
+  StrIndex(keys, vals, states, meta)
+}
+
+private fun addTagEntry(m: &mut StrIndex, key: String, tag: U64) {
+  val prev = mapU64Get(m, key)
+  if (prev != null) {
+    val merged = prev | tag
+    if (merged != prev) {
+      mapU64Set(m, key, merged)
+    }
+  } else {
+    mapU64Set(m, key, tag)
+  }
+}
+
+// Split a pipe-delimited word list "|a|b|c|" into O(1) StrIndex entries.
+fun addPipeWords(m: &mut StrIndex, pipeList: &String) {
+  addPipeWordsTagged(m, pipeList, 1u64)
+}
+
+private fun addPipeWordsTagged(m: &mut StrIndex, pipeList: &String, tag: U64) {
+  val b = pipeList.utf8
+  val n = b.len
+  var i = 0u64
+  while (i < n) decreases (n - i) {
+    if (b[i] == 124u8) {
+      i = i + 1u64
+    } else {
+      var j = i
+      while (j < n && b[j] != 124u8) decreases (n - j) {
+        j = j + 1u64
+      }
+      if (j > i) {
+        addTagEntry(m, strSlice(pipeList, i, j), tag)
+      }
+      i = j
+    }
+  }
+}
+
+private fun addPrefixSuffixPipe(
+  m: &mut StrIndex,
+  prefixesPipe: &String,
+  suffixesPipe: &String,
+  addLeadingDash: Bool,
+  tag: U64,
+) {
+  val pb = prefixesPipe.utf8
+  val pn = pb.len
+  val sb = suffixesPipe.utf8
+  val sn = sb.len
+  var pi = 0u64
+  while (pi < pn) decreases (pn - pi) {
+    if (pb[pi] == 124u8) {
+      pi = pi + 1u64
+    } else {
+      var pj = pi
+      while (pj < pn && pb[pj] != 124u8) decreases (pn - pj) {
+        pj = pj + 1u64
+      }
+      val pfx = strSlice(prefixesPipe, pi, pj)
+      var si = 0u64
+      while (si < sn) decreases (sn - si) {
+        if (sb[si] == 124u8) {
+          si = si + 1u64
+        } else {
+          var sj = si
+          while (sj < sn && sb[sj] != 124u8) decreases (sn - sj) {
+            sj = sj + 1u64
+          }
+          val sfx = strSlice(suffixesPipe, si, sj)
+          val full = if (addLeadingDash) { "-${pfx}-${sfx}" } else { "${pfx}-${sfx}" }
+          addTagEntry(m, full, tag)
+          si = sj
+        }
+      }
+      pi = pj
+    }
+  }
+}
+
+// Build complete O(1) StrIndex of all built-in static utility names, tagged by module bitmask.
+// Must remain 100% equivalent to `isBuiltinStaticUtility` across Layout, Visual, and Effects.
+fun buildBuiltinStaticIndex(): StrIndex {
+  var m = strIndexCapPow2(2048u64)
+
+  // ---- Layout static utilities (utilities_layout.clvr) ----
+  addPipeWordsTagged(m, "|sr-only|not-sr-only|pointer-events-none|pointer-events-auto|visible|invisible|collapse|static|fixed|absolute|relative|sticky|isolate|isolation-auto|order-none|float-start|float-end|float-right|float-left|float-none|clear-start|clear-end|clear-right|clear-left|clear-both|clear-none|box-border|box-content|block|inline-block|inline|hidden|inline-flex|table|inline-table|table-caption|table-cell|table-column|table-column-group|table-footer-group|table-header-group|table-row-group|table-row|flow-root|flex|grid|inline-grid|contents|list-item|field-sizing-content|field-sizing-fixed|container|flex-auto|flex-initial|flex-none|basis-auto|basis-full|basis-px|table-auto|table-fixed|caption-top|caption-bottom|border-collapse|border-separate|border-spacing-px|border-spacing-x-px|border-spacing-y-px|", UTIL_MOD_LAYOUT)
+  addPipeWordsTagged(m, "|break-before-auto|break-before-avoid|break-before-all|break-before-avoid-page|break-before-page|break-before-left|break-before-right|break-before-column|break-inside-auto|break-inside-avoid|break-inside-avoid-page|break-inside-avoid-column|break-after-auto|break-after-avoid|break-after-all|break-after-avoid-page|break-after-page|break-after-left|break-after-right|break-after-column|grid-flow-row|grid-flow-col|grid-flow-dense|grid-flow-row-dense|grid-flow-col-dense|flex-row|flex-row-reverse|flex-col|flex-col-reverse|flex-wrap|flex-nowrap|flex-wrap-reverse|", UTIL_MOD_LAYOUT)
+  addPipeWordsTagged(m, "|place-content-center|place-content-start|place-content-end|place-content-center-safe|place-content-end-safe|place-content-between|place-content-around|place-content-evenly|place-content-baseline|place-content-stretch|place-items-center|place-items-start|place-items-end|place-items-center-safe|place-items-end-safe|place-items-baseline|place-items-stretch|content-normal|content-center|content-start|content-end|content-center-safe|content-end-safe|content-between|content-around|content-evenly|content-baseline|content-stretch|items-center|items-start|items-end|items-center-safe|items-end-safe|items-baseline|items-baseline-last|items-stretch|justify-normal|justify-center|justify-start|justify-end|justify-center-safe|justify-end-safe|justify-between|justify-around|justify-evenly|justify-baseline|justify-stretch|justify-items-normal|justify-items-center|justify-items-start|justify-items-end|justify-items-center-safe|justify-items-end-safe|justify-items-stretch|place-self-auto|place-self-start|place-self-end|place-self-center|place-self-end-safe|place-self-center-safe|place-self-stretch|self-auto|self-start|self-end|self-center|self-end-safe|self-center-safe|self-stretch|self-baseline|self-baseline-last|justify-self-auto|justify-self-start|justify-self-end|justify-self-center|justify-self-end-safe|justify-self-center-safe|justify-self-stretch|gap-px|gap-x-px|gap-y-px|space-x-px|-space-x-px|space-y-px|-space-y-px|space-x-reverse|space-y-reverse|overflow-auto|overflow-hidden|overflow-clip|overflow-visible|overflow-scroll|overflow-x-auto|overflow-x-hidden|overflow-x-clip|overflow-x-visible|overflow-x-scroll|overflow-y-auto|overflow-y-hidden|overflow-y-clip|overflow-y-visible|overflow-y-scroll|overscroll-auto|overscroll-contain|overscroll-none|overscroll-x-auto|overscroll-x-contain|overscroll-x-none|overscroll-y-auto|overscroll-y-contain|overscroll-y-none|scroll-auto|scroll-smooth|", UTIL_MOD_LAYOUT)
+
+  val insetPrefixes = "|inset|inset-x|inset-y|start|end|top|right|bottom|left|"
+  addPrefixSuffixPipe(m, insetPrefixes, "|auto|full|px|", false, UTIL_MOD_LAYOUT)
+  addPrefixSuffixPipe(m, insetPrefixes, "|full|px|", true, UTIL_MOD_LAYOUT)
+
+  val marginPrefixes = "|m|mx|my|ms|me|mt|mr|mb|ml|"
+  addPrefixSuffixPipe(m, marginPrefixes, "|auto|px|", false, UTIL_MOD_LAYOUT)
+  addPrefixSuffixPipe(m, marginPrefixes, "|px|", true, UTIL_MOD_LAYOUT)
+
+  addPrefixSuffixPipe(m, "|p|px|py|ps|pe|pt|pr|pb|pl|", "|px|", false, UTIL_MOD_LAYOUT)
+
+  val sizingRoots = "|size|w|h|min-w|min-h|max-w|max-h|"
+  val sizingSuffixes = "|full|svw|lvw|dvw|svh|lvh|dvh|min|max|fit|px|"
+  addPrefixSuffixPipe(m, sizingRoots, sizingSuffixes, false, UTIL_MOD_LAYOUT)
+  addPipeWordsTagged(m, "|size-auto|w-auto|h-auto|min-w-auto|min-h-auto|h-lh|min-h-lh|max-h-lh|w-screen|min-w-screen|max-w-screen|h-screen|min-h-screen|max-h-screen|max-w-none|max-h-none|", UTIL_MOD_LAYOUT)
+
+  // ---- Visual & Typography static utilities (utilities_visual.clvr) ----
+  val blendBase = "|normal|multiply|screen|overlay|darken|lighten|color-dodge|color-burn|hard-light|soft-light|difference|exclusion|hue|saturation|color|luminosity|"
+  addPrefixSuffixPipe(m, "|bg-blend|mix-blend|", blendBase, false, UTIL_MOD_VISUAL)
+  addPipeWordsTagged(m, "|mix-blend-plus-darker|mix-blend-plus-lighter|", UTIL_MOD_VISUAL)
+  addPipeWordsTagged(m, "|border-solid|border-dashed|border-dotted|border-double|border-hidden|border-none|divide-x-reverse|divide-y-reverse|divide-solid|divide-dashed|divide-dotted|divide-double|divide-none|bg-auto|bg-cover|bg-contain|bg-fixed|bg-local|bg-scroll|bg-top|bg-top-left|bg-top-right|bg-bottom|bg-bottom-left|bg-bottom-right|bg-left|bg-right|bg-center|bg-left-top|bg-left-bottom|bg-right-top|bg-right-bottom|bg-repeat|bg-no-repeat|bg-repeat-x|bg-repeat-y|bg-repeat-round|bg-repeat-space|bg-none|via-none|bg-gradient-to-t|bg-gradient-to-tr|bg-gradient-to-r|bg-gradient-to-br|bg-gradient-to-b|bg-gradient-to-bl|bg-gradient-to-l|bg-gradient-to-tl|box-decoration-slice|box-decoration-clone|decoration-slice|decoration-clone|bg-clip-text|bg-clip-border|bg-clip-padding|bg-clip-content|bg-origin-border|bg-origin-padding|bg-origin-content|", UTIL_MOD_VISUAL)
+  addPipeWordsTagged(m, "|mask-none|mask-add|mask-subtract|mask-intersect|mask-exclude|mask-alpha|mask-luminance|mask-match|mask-type-alpha|mask-type-luminance|mask-auto|mask-cover|mask-contain|mask-top|mask-top-left|mask-top-right|mask-bottom|mask-bottom-left|mask-bottom-right|mask-left|mask-right|mask-center|mask-repeat|mask-no-repeat|mask-repeat-x|mask-repeat-y|mask-repeat-round|mask-repeat-space|mask-clip-border|mask-clip-padding|mask-clip-content|mask-clip-fill|mask-clip-stroke|mask-clip-view|mask-no-clip|mask-origin-border|mask-origin-padding|mask-origin-content|mask-origin-fill|mask-origin-stroke|mask-origin-view|mask-circle|mask-ellipse|mask-radial-closest-side|mask-radial-closest-corner|mask-radial-farthest-side|mask-radial-farthest-corner|mask-radial-at-top|mask-radial-at-top-left|mask-radial-at-top-right|mask-radial-at-bottom|mask-radial-at-bottom-left|mask-radial-at-bottom-right|mask-radial-at-left|mask-radial-at-right|mask-radial-at-center|fill-none|stroke-none|object-contain|object-cover|object-fill|object-none|object-scale-down|object-left-top|object-left-bottom|object-right-top|object-right-bottom|", UTIL_MOD_VISUAL)
+  addPipeWordsTagged(m, "|text-left|text-center|text-right|text-justify|text-start|text-end|truncate|text-ellipsis|text-clip|overflow-ellipsis|hyphens-none|hyphens-manual|hyphens-auto|whitespace-normal|whitespace-nowrap|whitespace-pre|whitespace-pre-line|whitespace-pre-wrap|whitespace-break-spaces|text-wrap|text-nowrap|text-balance|text-pretty|break-normal|break-all|break-keep|break-words|wrap-anywhere|wrap-break-word|wrap-normal|indent-px|-indent-px|align-baseline|align-top|align-middle|align-bottom|align-text-top|align-text-bottom|align-sub|align-super|uppercase|lowercase|capitalize|normal-case|italic|not-italic|underline|overline|line-through|no-underline|font-stretch-normal|font-stretch-ultra-condensed|font-stretch-extra-condensed|font-stretch-condensed|font-stretch-semi-condensed|font-stretch-semi-expanded|font-stretch-expanded|font-stretch-extra-expanded|font-stretch-ultra-expanded|decoration-solid|decoration-double|decoration-dotted|decoration-dashed|decoration-wavy|decoration-auto|decoration-from-font|leading-px|antialiased|subpixel-antialiased|normal-nums|ordinal|slashed-zero|lining-nums|oldstyle-nums|proportional-nums|tabular-nums|diagonal-fractions|stacked-fractions|text-shadow-initial|", UTIL_MOD_VISUAL)
+
+  // ---- Effects, Transforms & Interactivity static utilities (utilities_effects.clvr) ----
+  val cursorWords = "|auto|default|pointer|wait|text|move|help|not-allowed|none|context-menu|progress|cell|crosshair|vertical-text|alias|copy|no-drop|grab|grabbing|all-scroll|col-resize|row-resize|n-resize|e-resize|s-resize|w-resize|ne-resize|nw-resize|se-resize|sw-resize|ew-resize|ns-resize|nesw-resize|nwse-resize|zoom-in|zoom-out|"
+  addPrefixSuffixPipe(m, "|cursor|", cursorWords, false, UTIL_MOD_EFFECTS)
+
+  val scrollMPrefixes = "|scroll-m|scroll-mx|scroll-my|scroll-ms|scroll-me|scroll-mt|scroll-mr|scroll-mb|scroll-ml|"
+  val scrollPPrefixes = "|scroll-p|scroll-px|scroll-py|scroll-ps|scroll-pe|scroll-pt|scroll-pr|scroll-pb|scroll-pl|"
+  addPrefixSuffixPipe(m, scrollMPrefixes, "|px|", false, UTIL_MOD_EFFECTS)
+  addPrefixSuffixPipe(m, scrollMPrefixes, "|px|", true, UTIL_MOD_EFFECTS)
+  addPrefixSuffixPipe(m, scrollPPrefixes, "|px|", false, UTIL_MOD_EFFECTS)
+
+  addPipeWordsTagged(m, "|translate-none|translate-3d|translate-full|-translate-full|translate-px|-translate-px|translate-x-full|-translate-x-full|translate-x-px|-translate-x-px|translate-y-full|-translate-y-full|translate-y-px|-translate-y-px|translate-z-px|-translate-z-px|scale-none|scale-3d|rotate-none|transform-cpu|transform-gpu|transform-none|transform-flat|transform-3d|transform-content|transform-border|transform-fill|transform-stroke|transform-view|backface-visible|backface-hidden|touch-auto|touch-none|touch-manipulation|touch-pan-x|touch-pan-left|touch-pan-right|touch-pan-y|touch-pan-up|touch-pan-down|touch-pinch-zoom|select-none|select-text|select-all|select-auto|resize-none|resize-x|resize-y|resize|snap-none|snap-x|snap-y|snap-both|snap-mandatory|snap-proximity|snap-align-none|snap-start|snap-end|snap-center|snap-normal|snap-always|list-inside|list-outside|appearance-none|appearance-auto|scheme-normal|scheme-dark|scheme-light|scheme-light-dark|scheme-only-dark|scheme-only-light|accent-auto|", UTIL_MOD_EFFECTS)
+  addPipeWordsTagged(m, "|shadow-initial|inset-shadow-initial|ring-inset|outline-hidden|outline-none|outline-solid|outline-dashed|outline-dotted|outline-double|drop-shadow-none|transition-discrete|transition-normal|duration-initial|will-change-auto|will-change-scroll|will-change-contents|will-change-transform|content-none|contain-none|contain-content|contain-strict|contain-size|contain-inline-size|contain-layout|contain-paint|contain-style|forced-color-adjust-none|forced-color-adjust-auto|", UTIL_MOD_EFFECTS)
+
+  m
+}
+
+// Build complete O(1) StrIndex of all built-in functional utility roots, tagged by module bitmask.
+// Must remain 100% equivalent to `isBuiltinFunctionalUtility` across Layout, Visual, and Effects.
+fun buildBuiltinFuncIndex(): StrIndex {
+  var m = strIndexCapPow2(512u64)
+
+  // Layout functional roots (utilities_layout.clvr)
+  addPipeWordsTagged(m, "|inset|-inset|inset-x|-inset-x|inset-y|-inset-y|start|-start|end|-end|top|-top|right|-right|bottom|-bottom|left|-left|z|-z|order|-order|col|-col|col-span|col-start|-col-start|col-end|-col-end|row|-row|row-span|row-start|-row-start|row-end|-row-end|m|-m|mx|-mx|my|-my|ms|-ms|me|-me|mt|-mt|mr|-mr|mb|-mb|ml|-ml|p|px|py|ps|pe|pt|pr|pb|pl|line-clamp|aspect|size|w|h|min-w|min-h|max-w|max-h|max-w-screen|@container|flex|shrink|grow|flex-shrink|flex-grow|basis|border-spacing|border-spacing-x|border-spacing-y|columns|auto-cols|auto-rows|grid-cols|grid-rows|gap|gap-x|gap-y|space-x|-space-x|space-y|-space-y|", UTIL_MOD_LAYOUT)
+
+  // Visual & Typography functional roots (utilities_visual.clvr)
+  addPipeWordsTagged(m, "|rounded|rounded-s|rounded-e|rounded-t|rounded-r|rounded-b|rounded-l|rounded-ss|rounded-se|rounded-ee|rounded-es|rounded-tl|rounded-tr|rounded-br|rounded-bl|border|border-x|border-y|border-s|border-e|border-t|border-r|border-b|border-l|divide|divide-x|divide-y|bg|bg-size|bg-position|bg-linear|-bg-linear|bg-conic|-bg-conic|bg-radial|from|via|to|mask|mask-size|mask-position|mask-linear|-mask-linear|mask-linear-from|mask-linear-to|mask-conic|-mask-conic|mask-conic-from|mask-conic-to|mask-radial|mask-radial-at|mask-radial-from|mask-radial-to|mask-x-from|mask-x-to|mask-y-from|mask-y-to|mask-t-from|mask-t-to|mask-r-from|mask-r-to|mask-b-from|mask-b-to|mask-l-from|mask-l-to|fill|stroke|object|indent|-indent|align|font|font-stretch|placeholder|decoration|underline-offset|-underline-offset|leading|tracking|-tracking|text|text-shadow|", UTIL_MOD_VISUAL)
+
+  // Effects, Transforms & Interactivity functional roots (utilities_effects.clvr)
+  addPipeWordsTagged(m, "|origin|perspective-origin|perspective|translate|-translate|translate-x|-translate-x|translate-y|-translate-y|translate-z|-translate-z|scale|-scale|scale-x|-scale-x|scale-y|-scale-y|scale-z|-scale-z|rotate|-rotate|rotate-x|-rotate-x|rotate-y|-rotate-y|rotate-z|-rotate-z|skew|-skew|skew-x|-skew-x|skew-y|-skew-y|transform|cursor|list|list-image|accent|caret|scroll-m|-scroll-m|scroll-mx|-scroll-mx|scroll-my|-scroll-my|scroll-ms|-scroll-ms|scroll-me|-scroll-me|scroll-mt|-scroll-mt|scroll-mr|-scroll-mr|scroll-mb|-scroll-mb|scroll-ml|-scroll-ml|scroll-p|scroll-px|scroll-py|scroll-ps|scroll-pe|scroll-pt|scroll-pr|scroll-pb|scroll-pl|shadow|inset-shadow|ring|inset-ring|ring-offset|outline|outline-offset|-outline-offset|opacity|filter|backdrop-filter|blur|backdrop-blur|brightness|backdrop-brightness|contrast|backdrop-contrast|saturate|backdrop-saturate|grayscale|backdrop-grayscale|invert|backdrop-invert|sepia|backdrop-sepia|hue-rotate|-hue-rotate|backdrop-hue-rotate|-backdrop-hue-rotate|backdrop-opacity|drop-shadow|animate|transition|delay|duration|ease|will-change|content|contain|", UTIL_MOD_EFFECTS)
+
+  m
+}
+
 // ---- Utility Root Dispatch & Recognition ----
 
 fun isBuiltinStaticUtility(root: &String): Bool {
@@ -382,6 +546,36 @@ fun isBuiltinStaticUtility(root: &String): Bool {
 
 fun isBuiltinFunctionalUtility(root: &String): Bool {
   isLayoutFunctionalUtility(root) || isVisualFunctionalUtility(root) || isEffectsFunctionalUtility(root)
+}
+
+fun compileBuiltinStaticTagged(root: &String, mask: U64, theme: &Theme, arena: &mut AstArena): Buf<U64>? {
+  if ((mask & UTIL_MOD_LAYOUT) != 0u64) {
+    val a = compileLayoutStatic(root, theme, arena)
+    if (a != null) { return a }
+  }
+  if ((mask & UTIL_MOD_VISUAL) != 0u64) {
+    val b = compileVisualStatic(root, theme, arena)
+    if (b != null) { return b }
+  }
+  if ((mask & UTIL_MOD_EFFECTS) != 0u64) {
+    return compileEffectsStatic(root, theme, arena)
+  }
+  null
+}
+
+fun compileBuiltinFunctionalTagged(cand: &Candidate, mask: U64, theme: &Theme, arena: &mut AstArena): Buf<U64>? {
+  if ((mask & UTIL_MOD_LAYOUT) != 0u64) {
+    val a = compileLayoutFunctional(cand, theme, arena)
+    if (a != null) { return a }
+  }
+  if ((mask & UTIL_MOD_VISUAL) != 0u64) {
+    val b = compileVisualFunctional(cand, theme, arena)
+    if (b != null) { return b }
+  }
+  if ((mask & UTIL_MOD_EFFECTS) != 0u64) {
+    return compileEffectsFunctional(cand, theme, arena)
+  }
+  null
 }
 
 fun compileBuiltinStatic(root: &String, theme: &Theme, arena: &mut AstArena): Buf<U64>? {

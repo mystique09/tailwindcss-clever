@@ -24,6 +24,7 @@ const POLYFILL_ALL: U32 = 3u32
 const FLAG_MINIFY: U32 = 1u32
 const FLAG_NO_POLYFILLS: U32 = 2u32
 const FLAG_NO_LICENSE: U32 = 4u32
+const FLAG_OPTIMIZE: U32 = 8u32
 
 data CustomUtilityDef(
   val name: String,
@@ -52,11 +53,34 @@ data CompileState(
   val customUtils: Buf<CustomUtilityDef>,
   val customStaticIdx: StrIndex,
   val customFuncIdx: StrIndex,
+  val builtinStaticIdx: StrIndex,
+  val builtinFuncIdx: StrIndex,
   val pendingVariants: Buf<CustomVariantPending>,
   val inlineCandidates: Buf<String>,
   val invalidCandidates: StrIndex,
   val meta: Buf<U64>,
 )
+
+private fun emptyCompileState(): CompileState {
+  var meta = Buf<U64>()
+  meta.push(0u64)
+  meta.push(NO_NODE)
+  meta.push(NO_NODE)
+  CompileState(
+    astArena(),
+    emptyTheme(),
+    emptyVariantRegistry(),
+    Buf<CustomUtilityDef>(),
+    strIndexNew(),
+    strIndexNew(),
+    strIndexNew(),
+    strIndexNew(),
+    Buf<CustomVariantPending>(),
+    Buf<String>(),
+    strIndexNew(),
+    meta,
+  )
+}
 
 fun newCompileState(): CompileState {
   var meta = Buf<U64>()
@@ -70,6 +94,8 @@ fun newCompileState(): CompileState {
     Buf<CustomUtilityDef>(),
     strIndexNew(),
     strIndexNew(),
+    buildBuiltinStaticIndex(),
+    buildBuiltinFuncIndex(),
     Buf<CustomVariantPending>(),
     Buf<String>(),
     strIndexNew(),
@@ -1542,9 +1568,12 @@ private fun compileCandidateBodies(st: &mut CompileState, cand: &Candidate): Buf
       return bodies
     }
     CandKind.Static -> {
-      val builtin = compileBuiltinStatic(cand.root, th, st.arena)
-      if (builtin != null) {
-        bodies.push(builtin)
+      val bMask = mapU64Get(st.builtinStaticIdx, cand.root)
+      if (bMask != null) {
+        val builtin = compileBuiltinStaticTagged(cand.root, bMask, th, st.arena)
+        if (builtin != null) {
+          bodies.push(builtin)
+        }
       }
       val cidxOpt = mapU64Get(st.customStaticIdx, cand.root)
       if (cidxOpt != null) {
@@ -1560,9 +1589,12 @@ private fun compileCandidateBodies(st: &mut CompileState, cand: &Candidate): Buf
       return bodies
     }
     CandKind.Functional -> {
-      val builtin = compileBuiltinFunctional(cand, th, st.arena)
-      if (builtin != null) {
-        bodies.push(builtin)
+      val bMask = mapU64Get(st.builtinFuncIdx, cand.root)
+      if (bMask != null) {
+        val builtin = compileBuiltinFunctionalTagged(cand, bMask, th, st.arena)
+        if (builtin != null) {
+          bodies.push(builtin)
+        }
       }
       val cidxOpt = mapU64Get(st.customFuncIdx, cand.root)
       if (cidxOpt != null && cand.value.kind != CandValKind.None) {
@@ -1613,8 +1645,8 @@ private fun compileRawCandidate(
     st.theme.prefix,
     pool,
     st.vreg,
-    { k -> mapU64Contains(st.customStaticIdx, k) || isBuiltinStaticUtility(k) },
-    { k -> mapU64Contains(st.customFuncIdx, k) || isBuiltinFunctionalUtility(k) }
+    { k -> mapU64Contains(st.builtinStaticIdx, k) || mapU64Contains(st.customStaticIdx, k) },
+    { k -> mapU64Contains(st.builtinFuncIdx, k) || mapU64Contains(st.customFuncIdx, k) }
   )
   for (i in 0u64 until parsed.len) {
     val cand = parsed[i].share()
@@ -1765,6 +1797,7 @@ private fun registerAllCustomVariants(st: &mut CompileState, pool: &mut VariantP
   st = CompileState(
     st.arena.share(), st.theme.share(), builtVreg,
     st.customUtils.share(), st.customStaticIdx.share(), st.customFuncIdx.share(),
+    st.builtinStaticIdx.share(), st.builtinFuncIdx.share(),
     st.pendingVariants.share(), st.inlineCandidates.share(), st.invalidCandidates.share(), st.meta.share()
   )
   if (n == 0u64) { return Ok(0u64) }
@@ -1789,6 +1822,7 @@ private fun registerAllCustomVariants(st: &mut CompileState, pool: &mut VariantP
       st = CompileState(
         st.arena.share(), st.theme.share(), vr,
         st.customUtils.share(), st.customStaticIdx.share(), st.customFuncIdx.share(),
+        st.builtinStaticIdx.share(), st.builtinFuncIdx.share(),
         st.pendingVariants.share(), st.inlineCandidates.share(), st.invalidCandidates.share(), st.meta.share()
       )
     } else {
@@ -1797,6 +1831,7 @@ private fun registerAllCustomVariants(st: &mut CompileState, pool: &mut VariantP
       st = CompileState(
         st.arena.share(), st.theme.share(), vr,
         st.customUtils.share(), st.customStaticIdx.share(), st.customFuncIdx.share(),
+        st.builtinStaticIdx.share(), st.builtinFuncIdx.share(),
         st.pendingVariants.share(), st.inlineCandidates.share(), st.invalidCandidates.share(), st.meta.share()
       )
     }
@@ -1927,8 +1962,8 @@ private fun collectApplyDepsInAst(
           st.theme.prefix,
           pool,
           st.vreg,
-          { k -> mapU64Contains(st.customStaticIdx, k) || isBuiltinStaticUtility(k) },
-          { k -> mapU64Contains(st.customFuncIdx, k) || isBuiltinFunctionalUtility(k) }
+          { k -> mapU64Contains(st.builtinStaticIdx, k) || mapU64Contains(st.customStaticIdx, k) },
+          { k -> mapU64Contains(st.builtinFuncIdx, k) || mapU64Contains(st.customFuncIdx, k) }
         )
         for (pi in 0u64 until parsed.len) {
           val c = parsed[pi].share()
@@ -2601,7 +2636,7 @@ fun compileTailwindCss(
   // 8. Optimize AST: dedup, hoist @at-root, collect used vars & @property fallbacks
   var optArena = st.arena.share()
   var optTheme = st.theme.share()
-  st = newCompileState() // release st's shared refs so optArena & optTheme mutate in place (rc == 1)
+  st = emptyCompileState() // release st's shared refs so optArena & optTheme mutate in place (rc == 1)
   var opt = newOptContext(polyfills)
   var optRoot = optimizePass1(optArena, optTheme, opt, root, 0u32, 0u64, 32u64)
 
@@ -2669,6 +2704,11 @@ fun compileTailwindCss(
     for (k in insertAt until optRoot.len) { finalNodes.push(optRoot[k]) }
     finalNodes.push(propsLayerBlock)
     optRoot = finalNodes
+  }
+
+  // LightningCSS-style browser lowering & optimization (`--optimize` / `--minify`)
+  if ((flags & FLAG_OPTIMIZE) != 0u32) {
+    optRoot = optimizeForBrowsers(optArena, optRoot, minify)
   }
 
   // Prepend MIT license header comment (matching Tailwind CSS v4.1.18)
