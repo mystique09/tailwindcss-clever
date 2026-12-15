@@ -1,14 +1,14 @@
 package tailwindcss
 
 // Full Tailwind CSS v4.1.18 Compiler Pipeline:
-// - @import / @reference virtual & custom stylesheet resolution
+// - @import / @reference virtual & custom stylesheet resolution (layer/supports/media/url)
 // - @theme (default/inline/reference/static/prefix) + :root, :host emission
 // - @source / @source not / @source inline(...) brace expansion
-// - @utility (static + functional with --value(...) & --modifier(...))
-// - @custom-variant (shorthand & @slot AST block)
-// - @variant expansion
-// - CSS functions: --theme(), --alpha(), --spacing(), theme()
-// - @apply compilation & expansion
+// - @utility (static + functional with --value(...) & --modifier(...), nested & multi-def)
+// - @custom-variant (shorthand & @slot AST block, topological sort & cycle check)
+// - @variant expansion (including legacy top-level @variant as @custom-variant)
+// - CSS functions: --theme(), --alpha(), --spacing(), legacy theme()
+// - @apply compilation, canonical sorting, topological @utility deps & error diagnostics
 // - Candidate compilation, sorting, deduplication
 // - AST Optimization: & unwrapping, @at-root/@property hoisting & dedup,
 //   transitive CSS variable pruning, @keyframes pruning,
@@ -29,6 +29,7 @@ data CustomUtilityDef(
   val name: String,
   val isFunctional: Bool,
   val astNodes: Buf<U64>,
+  val nextIdx: U64, // linked list of additional @utility defs with the same name (NO_NODE if end)
 )
 
 data CustomVariantPending(
@@ -76,48 +77,173 @@ fun newCompileState(): CompileState {
   )
 }
 
-// ---- Step 1: Virtual & Custom @import / @reference Resolution ----
+// ---- Validation Helpers ----
+
+private fun isValidPrefix(s: &String): Bool {
+  val b = s.utf8
+  if (b.len == 0u64) { return false }
+  for (i in 0u64 until b.len) {
+    if (!isAsciiLower(b[i])) { return false }
+  }
+  true
+}
+
+// Upstream IS_VALID_STATIC_UTILITY_NAME = /^-?[a-z][a-zA-Z0-9/%._-]*$/
+private fun isValidStaticUtilityName(s: &String): Bool {
+  val b = s.utf8
+  val n = b.len
+  if (n == 0u64) { return false }
+  var start = 0u64
+  if (b[0] == 45u8) {
+    start = 1u64
+    if (n <= 1u64) { return false }
+  }
+  if (!isAsciiLower(b[start])) { return false }
+  for (i in start + 1u64 until n) {
+    val c = b[i]
+    if (!(isAsciiAlnum(c) || c == 47u8 || c == 37u8 || c == 46u8 || c == 95u8 || c == 45u8)) {
+      return false
+    }
+  }
+  true
+}
+
+// Upstream IS_VALID_FUNCTIONAL_UTILITY_NAME = /^-?[a-z][a-zA-Z0-9/%._-]*-\*$/
+private fun isValidFunctionalUtilityName(s: &String): Bool {
+  if (!strEndsWith(s, "-*") || s.len < 3u64) { return false }
+  val base = strSlice(s, 0u64, s.len - 2u64)
+  isValidStaticUtilityName(base)
+}
+
+private fun isQuotedStr(s: &String): Bool {
+  if (s.len < 2u64) { return false }
+  val a = strByte(s, 0u64)
+  val z = strByte(s, s.len - 1u64)
+  (a == 34u8 && z == 34u8) || (a == 39u8 && z == 39u8)
+}
 
 private fun stripQuotes(s: &String): String {
   val t = strTrim(s)
-  if (t.len >= 2u64) {
-    val a = strByte(t, 0u64)
-    val z = strByte(t, t.len - 1u64)
-    if ((a == 34u8 && z == 34u8) || (a == 39u8 && z == 39u8)) {
-      return strSlice(t, 1u64, t.len - 1u64)
-    }
+  if (isQuotedStr(t)) {
+    return strSlice(t, 1u64, t.len - 1u64)
   }
   t
 }
 
-private fun parseImportTarget(params: &String): (String, String) {
-  val t = strTrim(params)
-  if (t.len == 0u64) { return ("", "") }
-  val first = strByte(t, 0u64)
-  if (first == 34u8 || first == 39u8) {
-    val close = strFindByte(t, first, 1u64)
-    if (close != null) {
-      val ci = close
-      val uri = strSlice(t, 1u64, ci)
-      val rest = strTrim(strSlice(t, ci + 1u64, t.len))
-      return (uri, rest)
+private fun eventuallyUnquote(s: &String): String {
+  val t = strTrim(s)
+  if (!isQuotedStr(t)) { return t }
+  val q = strByte(t, 0u64)
+  val b = t.utf8
+  var out = strBufCap(b.len)
+  var i = 1u64
+  val end = b.len - 1u64
+  while (i < end) decreases (end - i) {
+    val c = b[i]
+    if (c == 92u8 && i + 1u64 < end && (b[i + 1u64] == q || b[i + 1u64] == 92u8)) {
+      out.pushByte(b[i + 1u64])
+      i = i + 2u64
+    } else {
+      out.pushByte(c)
+      i = i + 1u64
     }
   }
-  ("", t)
+  out.intoString()
+}
+
+// ---- Step 1: Virtual & Custom @import / @reference Resolution (`at-import.ts`) ----
+
+data ImportParams(
+  val matched: Bool,
+  val uri: String,
+  val hasLayer: Bool,
+  val layerName: String,
+  val hasSupports: Bool,
+  val supportsCond: String,
+  val hasMedia: Bool,
+  val mediaParams: String,
+)
+
+private fun parseImportParamsFull(params: &String): Result<ImportParams, String> {
+  var va = valArena()
+  val nodes = parseCssValue(va, params)
+  var hasUri = false
+  var uri = ""
+  var hasLayer = false
+  var layerName = ""
+  var hasSupports = false
+  var supportsCond = ""
+  var hasMedia = false
+  var mediaParams = ""
+
+  var i = 0u64
+  val n = nodes.len
+  while (i < n) decreases (n - i) {
+    val nid = nodes[i]
+    val node = va.nodes[nid].share()
+    if (node.kind == ValKind.Sep) {
+      i = i + 1u64
+    } else if (node.kind == ValKind.Word && !hasUri) {
+      if (!isQuotedStr(node.value)) {
+        return Ok(ImportParams(false, "", false, "", false, "", false, ""))
+      }
+      hasUri = true
+      uri = strSlice(node.value, 1u64, node.value.len - 1u64)
+      i = i + 1u64
+    } else if (node.kind == ValKind.Func && strToLowerAscii(node.value) == "url") {
+      // `@import url(...)` is kept as standard CSS @import
+      return Ok(ImportParams(false, "", false, "", false, "", false, ""))
+    } else if (!hasUri) {
+      return Ok(ImportParams(false, "", false, "", false, "", false, ""))
+    } else if ((node.kind == ValKind.Word || node.kind == ValKind.Func) &&
+               strToLowerAscii(node.value) == "layer") {
+      if (hasLayer) {
+        return Ok(ImportParams(false, "", false, "", false, "", false, ""))
+      }
+      if (hasSupports) {
+        return Err("`layer(…)` in an `@import` should come before any other functions or conditions")
+      }
+      hasLayer = true
+      if (node.kind == ValKind.Func) {
+        layerName = strTrim(valListToCss(va, node.children))
+      } else {
+        layerName = ""
+      }
+      i = i + 1u64
+    } else if (node.kind == ValKind.Func && strToLowerAscii(node.value) == "supports") {
+      if (hasSupports) {
+        return Ok(ImportParams(false, "", false, "", false, "", false, ""))
+      }
+      hasSupports = true
+      supportsCond = strTrim(valListToCss(va, node.children))
+      i = i + 1u64
+    } else {
+      var restIds = Buf<U64>()
+      for (k in i until n) { restIds.push(nodes[k]) }
+      hasMedia = true
+      mediaParams = strTrim(valListToCss(va, restIds))
+      break
+    }
+  }
+
+  if (!hasUri || uri.len == 0u64) {
+    return Ok(ImportParams(false, "", false, "", false, "", false, ""))
+  }
+  Ok(ImportParams(true, uri, hasLayer, layerName, hasSupports, supportsCond, hasMedia, mediaParams))
 }
 
 private fun lookupVirtualFile(uri: &String, extraFiles: &Buf<VirtualFile>): String? {
   if (uri == "tailwindcss" || uri == "tailwindcss/index.css" || uri == "tailwindcss/index") {
     return defaultTailwindIndexCss()
   }
-  if (uri == "tailwindcss/theme" || uri == "tailwindcss/theme.css") {
-    return "@layer theme {\n${defaultThemeCss()}\n}\n"
+  if (uri == "tailwindcss/theme" || uri == "tailwindcss/theme.css" || uri == "./theme.css") {
+    return defaultThemeCss()
   }
-  if (uri == "tailwindcss/preflight" || uri == "tailwindcss/preflight.css") {
-    return "@layer base {\n${defaultPreflightCss()}\n}\n"
+  if (uri == "tailwindcss/preflight" || uri == "tailwindcss/preflight.css" || uri == "./preflight.css") {
+    return defaultPreflightCss()
   }
-  if (uri == "tailwindcss/utilities" || uri == "tailwindcss/utilities.css") {
-    return "@layer utilities {\n  @tailwind utilities;\n}\n"
+  if (uri == "tailwindcss/utilities" || uri == "tailwindcss/utilities.css" || uri == "./utilities.css") {
+    return "@tailwind utilities;\n"
   }
   for (i in 0u64 until extraFiles.len) {
     if (extraFiles[i].path == uri) {
@@ -133,46 +259,48 @@ private fun resolveImportsPass(
   extraFiles: &Buf<VirtualFile>,
   fuel: U64,
 ): Result<Buf<U64>, String> decreases (fuel) {
-  if (fuel == 0u64) { return Ok(nodeIds.share()) }
+  if (fuel == 0u64) {
+    return Err("Exceeded maximum recursion depth while resolving `@import`")
+  }
   var out = Buf<U64>()
   for (i in 0u64 until nodeIds.len) {
     val id = nodeIds[i]
     val node = arena.nodes[id].share()
     if (node.kind == NodeKind.AtRule && (node.name == "@import" || node.name == "@reference")) {
       val isRef = node.name == "@reference"
-      val (uri, restParams) = parseImportTarget(node.value)
-      if (uri.len > 0u64 && !strStartsWith(uri, "http://") && !strStartsWith(uri, "https://") && !strStartsWith(uri, "data:")) {
-        val loaded = lookupVirtualFile(uri, extraFiles)
+      val parsedParams = parseImportParamsFull(node.value)?
+      if (parsedParams.matched &&
+          !strStartsWith(parsedParams.uri, "http://") &&
+          !strStartsWith(parsedParams.uri, "https://") &&
+          !strStartsWith(parsedParams.uri, "data:")) {
+        val loaded = lookupVirtualFile(parsedParams.uri, extraFiles)
         if (loaded != null) {
           val parsed = parseCss(arena, loaded)?
-          val resolved = resolveImportsPass(arena, parsed, extraFiles, fuel - 1u64)?
-          var wrapped = resolved
-          // Check `layer(name)` or `prefix(...)` or `important` or `theme(...)` in `restParams`
-          if (restParams.len > 0u64) {
-            val layerIdx = strFind(restParams, "layer(", 0u64)
-            if (layerIdx != null) {
-              val li = layerIdx
-              val endP = strFindByte(restParams, 41u8, li + 6u64)
-              if (endP != null) {
-                val lname = strTrim(strSlice(restParams, li + 6u64, endP))
-                var lw = Buf<U64>()
-                lw.push(arena.addAtRule("@layer", lname, wrapped))
-                wrapped = lw
-              }
-            }
-            // Forward tailwind import modifiers via @media wrapper so directive pass handles them
-            if (strContains(restParams, "prefix(") || strContains(restParams, "theme(") ||
-                strContains(restParams, "important") || strContains(restParams, "source(")) {
-              var mw = Buf<U64>()
-              mw.push(arena.addAtRule("@media", restParams.share(), wrapped))
-              wrapped = mw
-            }
+          var wrapped = resolveImportsPass(arena, parsed, extraFiles, fuel - 1u64)?
+          // Nesting order matches upstream `at-import.ts:buildImportNodes`:
+          // layer (innermost) -> media -> supports (outermost)
+          if (parsedParams.hasLayer) {
+            var lw = Buf<U64>()
+            lw.push(arena.addAtRule("@layer", parsedParams.layerName.share(), wrapped))
+            wrapped = lw
           }
           if (isRef) {
-            out.push(arena.addContext(CTX_REFERENCE, wrapped))
-          } else {
-            for (wi in 0u64 until wrapped.len) { out.push(wrapped[wi]) }
+            var mw = Buf<U64>()
+            mw.push(arena.addAtRule("@media", "reference", wrapped))
+            wrapped = mw
+          } else if (parsedParams.hasMedia && parsedParams.mediaParams.len > 0u64) {
+            var mw = Buf<U64>()
+            mw.push(arena.addAtRule("@media", parsedParams.mediaParams.share(), wrapped))
+            wrapped = mw
           }
+          if (parsedParams.hasSupports && parsedParams.supportsCond.len > 0u64) {
+            val sc = parsedParams.supportsCond.share()
+            val formatted = if (strByte(sc, 0u64) == 40u8) { sc } else { "(${sc})" }
+            var sw = Buf<U64>()
+            sw.push(arena.addAtRule("@supports", formatted, wrapped))
+            wrapped = sw
+          }
+          for (wi in 0u64 until wrapped.len) { out.push(wrapped[wi]) }
         } else {
           // Keep unresolved @import as standard CSS @import
           out.push(id)
@@ -191,14 +319,14 @@ private fun resolveImportsPass(
   Ok(out)
 }
 
-// ---- Step 2: Directive Processing (`@theme`, `@source`, `@utility`, `@custom-variant`, `@tailwind`) ----
+// ---- Step 2: Directive Processing (`@theme`, `@source`, `@utility`, `@custom-variant`, `@tailwind`, `@media`) ----
 
 private fun parseThemeParams(params: &String): (U32, String) {
   var opts = THEME_NONE
   var pfx = ""
-  val toks = strSplitWs(params)
+  val toks = segment(params, 32u8)
   for (i in 0u64 until toks.len) {
-    val t = toks[i].share()
+    val t = strTrim(toks[i])
     if (t == "inline") { opts = opts | THEME_INLINE }
     else if (t == "reference") { opts = opts | THEME_REFERENCE }
     else if (t == "default") { opts = opts | THEME_DEFAULT }
@@ -210,65 +338,142 @@ private fun parseThemeParams(params: &String): (U32, String) {
   (opts, pfx)
 }
 
-private fun processThemeBlock(st: &mut CompileState, nodeIds: &Buf<U64>, opts: U32) {
+private fun processThemeBlock(st: &mut CompileState, nodeIds: &Buf<U64>, opts: U32): Result<U64, String> {
   for (i in 0u64 until nodeIds.len) {
     val id = nodeIds[i]
     val node = st.arena.nodes[id].share()
-    if (node.kind == NodeKind.Declaration && strStartsWith(node.name, "--")) {
-      st.theme.add(node.name, node.value, opts)
+    if (node.kind == NodeKind.Comment) {
+      // ignore comments in @theme
+    } else if (node.kind == NodeKind.Declaration && strStartsWith(node.name, "--")) {
+      val key = cssUnescape(node.name)
+      if (strEndsWith(key, "-*") && node.value != "initial") {
+        return Err("Invalid theme value `${node.value}` for namespace `${key}`")
+      }
+      st.theme.add(key, node.value, opts)
     } else if (node.kind == NodeKind.AtRule && node.name == "@keyframes") {
       st.theme.addKeyframe(id)
+    } else {
+      return Err("`@theme` blocks must only contain custom properties or `@keyframes`.")
     }
   }
+  Ok(0u64)
 }
 
-private fun processSourceDirective(st: &mut CompileState, params: &String) {
+private fun processSourceDirective(st: &mut CompileState, params: &String): Result<U64, String> {
   val trimmed = strTrim(params)
   val negated = strStartsWith(trimmed, "not ")
-  val rest = if (negated) { strTrim(strSlice(trimmed, 4u64, trimmed.len)) } else { trimmed }
-  if (strStartsWith(rest, "inline(") && strEndsWith(rest, ")")) {
-    val inner = stripQuotes(strSlice(rest, 7u64, rest.len - 1u64))
-    val parts = strSplitWs(inner)
+  var path = if (negated) { strTrim(strSlice(trimmed, 4u64, trimmed.len)) } else { trimmed }
+  var isInline = false
+  if (strStartsWith(path, "inline(") && strEndsWith(path, ")")) {
+    isInline = true
+    path = strTrim(strSlice(path, 7u64, path.len - 1u64))
+  }
+  if (!isQuotedStr(path)) {
+    return Err("`@source` paths must be quoted.")
+  }
+  val inner = strSlice(path, 1u64, path.len - 1u64)
+  if (isInline) {
+    val parts = segment(inner, 32u8)
     for (pi in 0u64 until parts.len) {
-      val expanded = braceExpand(parts[pi])
-      for (ei in 0u64 until expanded.len) {
-        val tok = expanded[ei].share()
-        if (negated) {
-          mapU64Set(st.invalidCandidates, tok, 1u64)
-        } else {
-          st.inlineCandidates.push(tok)
+      val part = strTrim(parts[pi])
+      if (part.len > 0u64) {
+        val expanded = braceExpandChecked(part)?
+        for (ei in 0u64 until expanded.len) {
+          val tok = expanded[ei].share()
+          if (negated) {
+            mapU64Set(st.invalidCandidates, tok, 1u64)
+          } else {
+            st.inlineCandidates.push(tok)
+          }
         }
       }
     }
   }
+  Ok(0u64)
 }
 
-private fun processCustomVariantDirective(st: &mut CompileState, params: &String, children: &Buf<U64>) {
+private fun astContainsAtRule(arena: &AstArena, nodeIds: &Buf<U64>, targetName: &String, fuel: U64): Bool decreases (fuel) {
+  if (fuel == 0u64) { return false }
+  for (i in 0u64 until nodeIds.len) {
+    val node = arena.nodes[nodeIds[i]].share()
+    if (node.kind == NodeKind.AtRule && node.name == targetName) { return true }
+    if (node.kind == NodeKind.Rule || node.kind == NodeKind.AtRule || node.kind == NodeKind.Context) {
+      if (astContainsAtRule(arena, node.children, targetName, fuel - 1u64)) { return true }
+    }
+  }
+  false
+}
+
+private fun processCustomVariantDirective(
+  st: &mut CompileState,
+  params: &String,
+  children: &Buf<U64>,
+): Result<U64, String> {
   val trimmed = strTrim(params)
-  if (trimmed.len == 0u64) { return }
-  // Check shorthand form: `@custom-variant dark (&:where(.dark, .dark *));`
-  val lp = strFindByte(trimmed, 40u8, 0u64)
-  if (children.len == 0u64 && lp != null && strEndsWith(trimmed, ")")) {
-    val li = lp
-    val name = strTrim(strSlice(trimmed, 0u64, li))
-    val body = strTrim(strSlice(trimmed, li + 1u64, trimmed.len - 1u64))
-    val selsRaw = segment(body, 44u8)
+  if (trimmed.len == 0u64) {
+    return Err("`@custom-variant` requires a variant name.")
+  }
+  val segs = segment(trimmed, 32u8)
+  val name = strTrim(segs[0])
+  if (!isValidVariantName(name)) {
+    return Err("`@custom-variant ${name}` defines an invalid variant name. Variants should only contain alphanumeric, dashes, or underscore characters and start with a lowercase letter or number.")
+  }
+  var selParts = Buf<String>()
+  for (si in 1u64 until segs.len) {
+    val sp = strTrim(segs[si])
+    if (sp.len > 0u64) { selParts.push(sp) }
+  }
+  val selector = strJoin(selParts, " ")
+
+  if (children.len > 0u64 && selector.len > 0u64) {
+    return Err("`@custom-variant ${name}` cannot have both a selector and a body.")
+  }
+
+  if (children.len == 0u64) {
+    if (selector.len == 0u64) {
+      return Err("`@custom-variant ${name}` has no selector or body.")
+    }
+    if (!strStartsWith(selector, "(") || !strEndsWith(selector, ")")) {
+      return Err("`@custom-variant ${name} ${selector}` selector is invalid.")
+    }
+    val inner = strSlice(selector, 1u64, selector.len - 1u64)
+    val selsRaw = segment(inner, 44u8)
+    if (selsRaw.len == 0u64) {
+      return Err("`@custom-variant ${name} (${inner})` selector is invalid.")
+    }
     var sels = Buf<String>()
     for (i in 0u64 until selsRaw.len) {
       val s = strTrim(selsRaw[i])
-      if (s.len > 0u64) { sels.push(s) }
+      if (s.len == 0u64) {
+        return Err("`@custom-variant ${name} (${inner})` selector is invalid.")
+      }
+      sels.push(s)
     }
-    if (name.len > 0u64 && sels.len > 0u64) {
-      st.pendingVariants.push(CustomVariantPending(name, false, sels, Buf<U64>()))
-    }
-  } else if (children.len > 0u64) {
-    // Block form: `@custom-variant name { ... @slot; ... }`
-    val toks = strSplitWs(trimmed)
-    if (toks.len > 0u64) {
-      val name = toks[0].share()
-      st.pendingVariants.push(CustomVariantPending(name, true, Buf<String>(), children.share()))
+    st.pendingVariants.push(CustomVariantPending(name, false, sels, Buf<U64>()))
+    return Ok(0u64)
+  }
+
+  st.pendingVariants.push(CustomVariantPending(name, true, Buf<String>(), children.share()))
+  Ok(0u64)
+}
+
+private fun hasNonThemeAtTopOfRefTheme(arena: &AstArena, nodeIds: &Buf<U64>, fuel: U64): Bool decreases (fuel) {
+  if (fuel == 0u64) { return false }
+  for (i in 0u64 until nodeIds.len) {
+    val node = arena.nodes[nodeIds[i]].share()
+    if (node.kind == NodeKind.Context) {
+      if (hasNonThemeAtTopOfRefTheme(arena, node.children, fuel - 1u64)) { return true }
+    } else if (node.kind == NodeKind.AtRule) {
+      if (node.name != "@theme" && node.name != "@layer" && node.name != "@media" && node.name != "@supports") {
+        // non-@theme at-rule like @tailwind is allowed to pass in upstream (only non-at-rule throws)
+      } else if (node.name != "@theme") {
+        if (hasNonThemeAtTopOfRefTheme(arena, node.children, fuel - 1u64)) { return true }
+      }
+    } else if (node.kind != NodeKind.Comment) {
+      return true
     }
   }
+  false
 }
 
 private fun processDirectivesPass(
@@ -276,229 +481,677 @@ private fun processDirectivesPass(
   nodeIds: &Buf<U64>,
   inRef: Bool,
   inheritedThemeOpts: U32,
+  parentDepth: U64,
   fuel: U64,
-): Buf<U64> decreases (fuel) {
+): Result<Buf<U64>, String> decreases (fuel) {
   var out = Buf<U64>()
-  if (fuel == 0u64) { return out }
+  if (fuel == 0u64) { return Ok(out) }
   for (i in 0u64 until nodeIds.len) {
     val id = nodeIds[i]
     val node = st.arena.nodes[id].share()
     if (node.kind == NodeKind.Context) {
       val nextRef = inRef || ((node.flags & CTX_REFERENCE) != 0u32)
-      val kids = processDirectivesPass(st, node.children, nextRef, inheritedThemeOpts, fuel - 1u64)
+      val kids = processDirectivesPass(st, node.children, nextRef, inheritedThemeOpts, parentDepth, fuel - 1u64)?
       st.arena.setChildren(id, kids)
       out.push(id)
     } else if (node.kind == NodeKind.AtRule) {
-      val an = node.name.share()
+      var an = node.name.share()
+
+      // Legacy top-level `@variant` acting as `@custom-variant` (bodyless or containing `@slot`)
+      if (an == "@variant" && parentDepth == 0u64) {
+        if (node.children.len == 0u64 || astContainsAtRule(st.arena, node.children, "@slot", 32u64)) {
+          an = "@custom-variant"
+        }
+      }
+
       if (an == "@theme") {
         val (opts0, pfx) = parseThemeParams(node.value)
         var opts = opts0 | inheritedThemeOpts
         if (inRef) { opts = opts | THEME_REFERENCE }
         if (pfx.len > 0u64) {
+          if (!isValidPrefix(pfx)) {
+            return Err("The prefix \"${pfx}\" is invalid. Prefixes must be lowercase ASCII letters (a-z) only.")
+          }
           st.theme.setPrefix(pfx)
         }
-        processThemeBlock(st, node.children, opts)
-        if (!inRef && st.meta[META_THEME_SLOT] == NO_NODE) {
+        val _tb = processThemeBlock(st, node.children, opts)?
+        if (st.meta[META_THEME_SLOT] == NO_NODE) {
           val slot = st.arena.addContext(CTX_THEME, Buf<U64>())
           st.meta[META_THEME_SLOT] = slot
           out.push(slot)
         }
-      } else if (an == "@tailwind" && strStartsWith(strTrim(node.value), "utilities")) {
+      } else if (an == "@tailwind" && (strTrim(node.value) == "utilities" || strStartsWith(strTrim(node.value), "utilities "))) {
         if (!inRef && st.meta[META_UTILITIES_SLOT] == NO_NODE) {
+          val twParams = segment(strTrim(node.value), 32u8)
+          for (pi in 0u64 until twParams.len) {
+            val tp = strTrim(twParams[pi])
+            if (strStartsWith(tp, "source(") && strEndsWith(tp, ")")) {
+              val sp = strTrim(strSlice(tp, 7u64, tp.len - 1u64))
+              if (sp != "none" && !isQuotedStr(sp)) {
+                return Err("`source(…)` paths must be quoted.")
+              }
+            }
+          }
           val slot = st.arena.addContext(0u32, Buf<U64>())
           st.meta[META_UTILITIES_SLOT] = slot
           out.push(slot)
         }
       } else if (an == "@source") {
-        processSourceDirective(st, node.value)
+        if (node.children.len > 0u64) {
+          return Err("`@source` cannot have a body.")
+        }
+        if (parentDepth > 0u64) {
+          return Err("`@source` cannot be nested.")
+        }
+        val _sr = processSourceDirective(st, node.value)?
       } else if (an == "@utility") {
+        if (parentDepth > 0u64) {
+          return Err("`@utility` cannot be nested.")
+        }
         val uname = strTrim(node.value)
-        if (uname.len > 0u64 && node.children.len > 0u64) {
-          val isFunc = strEndsWith(uname, "-*")
-          val cleanName = if (isFunc) { strSlice(uname, 0u64, uname.len - 2u64) } else { uname }
-          val uidx = st.customUtils.len
-          st.customUtils.push(CustomUtilityDef(cleanName.share(), isFunc, node.children.share()))
+        if (node.children.len == 0u64) {
+          return Err("`@utility ${uname}` is empty. Utilities should include at least one property.")
+        }
+        val isFunc = isValidFunctionalUtilityName(uname)
+        val isStatic = !isFunc && isValidStaticUtilityName(uname)
+        if (!isFunc && !isStatic) {
+          if (!strEndsWith(uname, "-*")) {
+            if (strEndsWith(uname, "*")) {
+              return Err("`@utility ${uname}` defines an invalid utility name. A functional utility must end in `-*`.")
+            } else if (strContainsByte(uname, 42u8)) {
+              return Err("`@utility ${uname}` defines an invalid utility name. The dynamic portion marked by `-*` must appear once at the end.")
+            }
+          }
+          return Err("`@utility ${uname}` defines an invalid utility name. Utilities should be alphanumeric and start with a lowercase letter.")
+        }
+        val cleanName = if (isFunc) { strSlice(uname, 0u64, uname.len - 2u64) } else { uname }
+        val uidx = st.customUtils.len
+        st.customUtils.push(CustomUtilityDef(cleanName.share(), isFunc, node.children.share(), NO_NODE))
+        val existingHead = if (isFunc) {
+          mapU64Get(st.customFuncIdx, cleanName)
+        } else {
+          mapU64Get(st.customStaticIdx, cleanName)
+        }
+        if (existingHead == null) {
           if (isFunc) {
             mapU64Set(st.customFuncIdx, cleanName, uidx)
           } else {
             mapU64Set(st.customStaticIdx, cleanName, uidx)
           }
+        } else {
+          var tail = existingHead
+          var guard = 128u64
+          while (tail < st.customUtils.len && st.customUtils[tail].nextIdx != NO_NODE && guard > 0u64) decreases (guard) {
+            guard = guard - 1u64
+            tail = st.customUtils[tail].nextIdx
+          }
+          if (tail < st.customUtils.len) {
+            val td = st.customUtils[tail].share()
+            st.customUtils[tail] = CustomUtilityDef(td.name.share(), td.isFunctional, td.astNodes.share(), uidx)
+          }
         }
       } else if (an == "@custom-variant") {
-        processCustomVariantDirective(st, node.value, node.children)
-      } else if (an == "@media" && (strContains(node.value, "prefix(") || strContains(node.value, "important") ||
-                                     strContains(node.value, "theme(") || strContains(node.value, "source("))) {
-        // Extract Tailwind @import modifiers carried in synthetic @media wrapper
+        if (parentDepth > 0u64) {
+          return Err("`@custom-variant` cannot be nested.")
+        }
+        val _cv = processCustomVariantDirective(st, node.value, node.children)?
+      } else if (an == "@media") {
+        val mParams = segment(node.value, 32u8)
+        var unknownParams = Buf<String>()
         var extraThemeOpts = inheritedThemeOpts
-        val pfxIdx = strFind(node.value, "prefix(", 0u64)
-        if (pfxIdx != null) {
-          val pi = pfxIdx
-          val ep = strFindByte(node.value, 41u8, pi + 7u64)
-          if (ep != null) {
-            val pfxVal = strTrim(strSlice(node.value, pi + 7u64, ep))
-            if (pfxVal.len > 0u64) { st.theme.setPrefix(pfxVal) }
-          }
-        }
-        if (strContains(node.value, "important")) {
-          st.meta[META_GLOBAL_IMPORTANT] = 1u64
-        }
-        val thIdx = strFind(node.value, "theme(", 0u64)
-        if (thIdx != null) {
-          val ti = thIdx
-          val ep = strFindByte(node.value, 41u8, ti + 6u64)
-          if (ep != null) {
-            val (tOpts, _) = parseThemeParams(strSlice(node.value, ti + 6u64, ep))
+        var becomeRef = false
+        var hadTwParam = false
+
+        for (pi in 0u64 until mParams.len) {
+          val p = strTrim(mParams[pi])
+          if (p.len == 0u64) {
+            // skip
+          } else if (strStartsWith(p, "source(") && strEndsWith(p, ")")) {
+            hadTwParam = true
+            val sp = strTrim(strSlice(p, 7u64, p.len - 1u64))
+            if (sp != "none" && !isQuotedStr(sp)) {
+              return Err("`source(…)` paths must be quoted.")
+            }
+          } else if (strStartsWith(p, "theme(") && strEndsWith(p, ")")) {
+            hadTwParam = true
+            val tpStr = strSlice(p, 6u64, p.len - 1u64)
+            val (tOpts, tPfx) = parseThemeParams(tpStr)
+            if ((tOpts & THEME_REFERENCE) != 0u32 && hasNonThemeAtTopOfRefTheme(st.arena, node.children, 32u64)) {
+              return Err("Files imported with `@import \"…\" theme(reference)` must only contain `@theme` blocks.\nUse `@reference \"…\";` instead.")
+            }
+            if (tPfx.len > 0u64) {
+              if (!isValidPrefix(tPfx)) {
+                return Err("The prefix \"${tPfx}\" is invalid. Prefixes must be lowercase ASCII letters (a-z) only.")
+              }
+              st.theme.setPrefix(tPfx)
+            }
             extraThemeOpts = extraThemeOpts | tOpts
+          } else if (strStartsWith(p, "prefix(") && strEndsWith(p, ")")) {
+            hadTwParam = true
+            val pfxVal = strTrim(strSlice(p, 7u64, p.len - 1u64))
+            if (!isValidPrefix(pfxVal)) {
+              return Err("The prefix \"${pfxVal}\" is invalid. Prefixes must be lowercase ASCII letters (a-z) only.")
+            }
+            st.theme.setPrefix(pfxVal)
+          } else if (p == "important") {
+            hadTwParam = true
+            st.meta[META_GLOBAL_IMPORTANT] = 1u64
+          } else if (p == "reference") {
+            hadTwParam = true
+            becomeRef = true
+          } else {
+            unknownParams.push(p)
           }
         }
-        val kids = processDirectivesPass(st, node.children, inRef, extraThemeOpts, fuel - 1u64)
-        for (ki in 0u64 until kids.len) { out.push(kids[ki]) }
+
+        val childRef = inRef || becomeRef
+        if (unknownParams.len > 0u64) {
+          val newMediaVal = strJoin(unknownParams, " ")
+          st.arena.setNodeValue(id, newMediaVal)
+          val kids = processDirectivesPass(st, node.children, childRef, extraThemeOpts, parentDepth + 1u64, fuel - 1u64)?
+          if (becomeRef) {
+            var refWrap = Buf<U64>()
+            refWrap.push(st.arena.addContext(CTX_REFERENCE, kids))
+            st.arena.setChildren(id, refWrap)
+          } else {
+            st.arena.setChildren(id, kids)
+          }
+          out.push(id)
+        } else if (hadTwParam) {
+          val kids = processDirectivesPass(st, node.children, childRef, extraThemeOpts, parentDepth, fuel - 1u64)?
+          if (becomeRef) {
+            out.push(st.arena.addContext(CTX_REFERENCE, kids))
+          } else {
+            for (ki in 0u64 until kids.len) { out.push(kids[ki]) }
+          }
+        } else {
+          val kids = processDirectivesPass(st, node.children, childRef, extraThemeOpts, parentDepth + 1u64, fuel - 1u64)?
+          st.arena.setChildren(id, kids)
+          out.push(id)
+        }
       } else {
-        val kids = processDirectivesPass(st, node.children, inRef, inheritedThemeOpts, fuel - 1u64)
+        // `@layer` does not block top-level directives inside `@import "tailwindcss"` (`@layer theme { @theme ... }`)
+        val nextDepth = if (an == "@layer") { parentDepth } else { parentDepth + 1u64 }
+        val kids = processDirectivesPass(st, node.children, inRef, inheritedThemeOpts, nextDepth, fuel - 1u64)?
         st.arena.setChildren(id, kids)
         out.push(id)
       }
     } else if (node.kind == NodeKind.Rule) {
-      val kids = processDirectivesPass(st, node.children, inRef, inheritedThemeOpts, fuel - 1u64)
+      val kids = processDirectivesPass(st, node.children, inRef, inheritedThemeOpts, parentDepth + 1u64, fuel - 1u64)?
       st.arena.setChildren(id, kids)
       out.push(id)
     } else {
       out.push(id)
     }
   }
-  out
+  Ok(out)
 }
 
-// ---- Step 3: CSS Functions (`--theme()`, `--alpha()`, `--spacing()`, `theme()`) ----
+// ---- Step 3: CSS Functions (`--theme()`, `--alpha()`, `--spacing()`, legacy `theme()`) ----
 
-private fun resolveThemeDotPath(pathRaw: &String, theme: &Theme, forceInline: Bool): String? {
-  val clean = stripQuotes(pathRaw)
-  if (strStartsWith(clean, "--")) {
-    val opts = if (forceInline) { THEME_INLINE } else { 0u32 }
-    var ns = Buf<String>()
-    ns.push(clean)
-    return theme.resolve(null, ns, opts)
-  }
-  // Convert Tailwind v3 dot path `colors.blue.500` -> `--color-blue-500`, `spacing.4` -> `--spacing` * 4
-  val parts = strSplitByte(clean, 46u8)
-  if (parts.len == 0u64) { return null }
-  val head = parts[0].share()
-  if (head == "colors" && parts.len >= 2u64) {
-    var sb = strBuf()
-    sb.pushStr("--color")
-    for (i in 1u64 until parts.len) { sb.pushByte(45u8); sb.pushStr(parts[i]) }
-    val key = sb.intoString()
-    var ns = Buf<String>()
-    ns.push(key)
-    return theme.resolve(null, ns, if (forceInline) { THEME_INLINE } else { 0u32 })
-  }
-  if (head == "spacing" && parts.len == 2u64) {
-    val mult = parts[1].share()
-    val sp = theme.resolveOne(null, "--spacing")
-    if (sp != null && isQuarterStep(mult)) {
-      val spVal = sp
-      return Some("calc(${spVal} * ${mult})")
+private fun camelToKebab(s: &String): String {
+  val b = s.utf8
+  val n = b.len
+  var out = strBufCap(n + 4u64)
+  for (i in 0u64 until n) {
+    val c = b[i]
+    if (i > 0u64 && isAsciiUpper(c) && isAsciiLower(b[i - 1u64])) {
+      out.pushByte(45u8)
+      out.pushByte(c + 32u8)
+    } else {
+      out.pushByte(c)
     }
   }
-  // Generic `--<part1>-<part2>...`
+  out.intoString()
+}
+
+// Parse legacy `theme()` dot/bracket key path (e.g. `spacing[2.5]`, `colors.red.500`, `fontSize.lg`)
+private fun splitLegacyKeyPath(path: &String): Buf<String> {
+  var parts = Buf<String>()
+  val b = path.utf8
+  val n = b.len
+  var cur = strBuf()
+  var i = 0u64
+  while (i < n) decreases (n - i) {
+    val c = b[i]
+    if (c == 46u8) { // '.'
+      if (!cur.isEmpty()) {
+        parts.push(cur.intoString())
+        cur = strBuf()
+      }
+      i = i + 1u64
+    } else if (c == 91u8) { // '['
+      if (!cur.isEmpty()) {
+        parts.push(cur.intoString())
+        cur = strBuf()
+      }
+      val close = strFindByte(path, 93u8, i + 1u64)
+      if (close != null) {
+        val ci = close
+        val inner = eventuallyUnquote(strSlice(path, i + 1u64, ci))
+        if (inner.len > 0u64) { parts.push(inner) }
+        i = ci + 1u64
+      } else {
+        cur.pushByte(c)
+        i = i + 1u64
+      }
+    } else {
+      cur.pushByte(c)
+      i = i + 1u64
+    }
+  }
+  if (!cur.isEmpty()) {
+    parts.push(cur.intoString())
+  }
+  parts
+}
+
+private fun mapOldNamespace(head: &String): String {
+  if (head == "animation") { return "animate" }
+  if (head == "aspectRatio") { return "aspect" }
+  if (head == "borderRadius") { return "radius" }
+  if (head == "boxShadow") { return "shadow" }
+  if (head == "colors") { return "color" }
+  if (head == "containers") { return "container" }
+  if (head == "fontFamily") { return "font" }
+  if (head == "fontSize") { return "text" }
+  if (head == "letterSpacing") { return "tracking" }
+  if (head == "lineHeight") { return "leading" }
+  if (head == "maxWidth") { return "container" }
+  if (head == "screens") { return "breakpoint" }
+  if (head == "transitionTimingFunction") { return "ease" }
+  camelToKebab(head)
+}
+
+private fun resolveThemeVarWithOptionalAlpha(pathRaw: &String, theme: &Theme, forceInline: Bool): String? {
+  var path = strTrim(pathRaw)
+  var modifier = ""
+  val slash = strRfindByte(path, 47u8, path.len)
+  if (slash != null) {
+    val si = slash
+    modifier = strTrim(strSlice(path, si + 1u64, path.len))
+    path = strTrim(strSlice(path, 0u64, si))
+  }
+  val opts = if (forceInline) { THEME_INLINE } else { 0u32 }
+  val resolved = theme.resolve(null, singleStrBuf(path), opts) ?: return null
+  if (modifier.len > 0u64) {
+    return withAlpha(resolved, modifier)
+  }
+  resolved
+}
+
+private fun resolveLegacyDefaultTheme(head: &String, rest: &String): String? {
+  if (head == "fontFamily") {
+    if (rest == "sans") {
+      return "ui-sans-serif, system-ui, sans-serif, \"Apple Color Emoji\", \"Segoe UI Emoji\", \"Segoe UI Symbol\", \"Noto Color Emoji\""
+    }
+    if (rest == "serif") { return "ui-serif, Georgia, Cambria, \"Times New Roman\", Times, serif" }
+    if (rest == "mono") {
+      return "ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, \"Liberation Mono\", \"Courier New\", monospace"
+    }
+    return null
+  }
+  if (head == "fontWeight") {
+    if (rest == "thin") { return "100" }
+    if (rest == "extralight") { return "200" }
+    if (rest == "light") { return "300" }
+    if (rest == "normal") { return "400" }
+    if (rest == "medium") { return "500" }
+    if (rest == "semibold") { return "600" }
+    if (rest == "bold") { return "700" }
+    if (rest == "extrabold") { return "800" }
+    if (rest == "black") { return "900" }
+    return null
+  }
+  if (head == "fontSize") {
+    if (rest == "xs") { return "0.75rem" }
+    if (rest == "sm") { return "0.875rem" }
+    if (rest == "base") { return "1rem" }
+    if (rest == "lg") { return "1.125rem" }
+    if (rest == "xl") { return "1.25rem" }
+    if (rest == "2xl") { return "1.5rem" }
+    if (rest == "3xl") { return "1.875rem" }
+    if (rest == "4xl") { return "2.25rem" }
+    if (rest == "5xl") { return "3rem" }
+    if (rest == "6xl") { return "3.75rem" }
+    if (rest == "7xl") { return "4.5rem" }
+    if (rest == "8xl") { return "6rem" }
+    if (rest == "9xl") { return "8rem" }
+    return null
+  }
+  if (head == "screens") {
+    if (rest == "sm") { return "640px" }
+    if (rest == "md") { return "768px" }
+    if (rest == "lg") { return "1024px" }
+    if (rest == "xl") { return "1280px" }
+    if (rest == "2xl") { return "1536px" }
+    return null
+  }
+  if (head == "borderRadius") {
+    if (rest == "none") { return "0px" }
+    if (rest == "sm") { return "0.125rem" }
+    if (rest == "" || rest == "DEFAULT") { return "0.25rem" }
+    if (rest == "md") { return "0.375rem" }
+    if (rest == "lg") { return "0.5rem" }
+    if (rest == "xl") { return "0.75rem" }
+    if (rest == "2xl") { return "1rem" }
+    if (rest == "3xl") { return "1.5rem" }
+    if (rest == "full") { return "9999px" }
+    return null
+  }
+  if (head == "blur") {
+    if (rest == "0") { return "0" }
+    if (rest == "none") { return "" }
+    if (rest == "sm") { return "4px" }
+    if (rest == "" || rest == "DEFAULT") { return "8px" }
+    if (rest == "md") { return "12px" }
+    if (rest == "lg") { return "16px" }
+    if (rest == "xl") { return "24px" }
+    if (rest == "2xl") { return "40px" }
+    if (rest == "3xl") { return "64px" }
+    return null
+  }
+  if (head == "letterSpacing") {
+    if (rest == "tighter") { return "-0.05em" }
+    if (rest == "tight") { return "-0.025em" }
+    if (rest == "normal") { return "0em" }
+    if (rest == "wide") { return "0.025em" }
+    if (rest == "wider") { return "0.05em" }
+    if (rest == "widest") { return "0.1em" }
+    return null
+  }
+  if (head == "lineHeight") {
+    if (rest == "none") { return "1" }
+    if (rest == "tight") { return "1.25" }
+    if (rest == "snug") { return "1.375" }
+    if (rest == "normal") { return "1.5" }
+    if (rest == "relaxed") { return "1.625" }
+    if (rest == "loose") { return "2" }
+    return null
+  }
+  if (head == "aspectRatio") {
+    if (rest == "auto") { return "auto" }
+    if (rest == "square") { return "1 / 1" }
+    if (rest == "video") { return "16 / 9" }
+    return null
+  }
+  if (head == "animation") {
+    if (rest == "none") { return "none" }
+    if (rest == "spin") { return "spin 1s linear infinite" }
+    if (rest == "ping") { return "ping 1s cubic-bezier(0, 0, 0.2, 1) infinite" }
+    if (rest == "pulse") { return "pulse 2s cubic-bezier(0.4, 0, 0.6, 1) infinite" }
+    if (rest == "bounce") { return "bounce 1s infinite" }
+    return null
+  }
+  if (head == "transitionTimingFunction") {
+    if (rest == "" || rest == "DEFAULT") { return "cubic-bezier(0.4, 0, 0.2, 1)" }
+    if (rest == "linear") { return "linear" }
+    if (rest == "in") { return "cubic-bezier(0.4, 0, 1, 1)" }
+    if (rest == "out") { return "cubic-bezier(0, 0, 0.2, 1)" }
+    if (rest == "in-out") { return "cubic-bezier(0.4, 0, 0.2, 1)" }
+    return null
+  }
+  if (head == "zIndex") {
+    if (rest == "auto") { return "auto" }
+    if (isNonNegInt(rest)) { return rest.share() }
+    return null
+  }
+  if (head == "opacity") {
+    if (isNonNegInt(rest)) { return "${rest}%" }
+    return null
+  }
+  null
+}
+
+private fun resolveLegacyThemePath(pathRaw: &String, theme: &Theme): String? {
+  var path = eventuallyUnquote(pathRaw)
+  var modifier = ""
+  val slash = strRfindByte(path, 47u8, path.len)
+  if (slash != null) {
+    val si = slash
+    modifier = strTrim(strSlice(path, si + 1u64, path.len))
+    path = strTrim(strSlice(path, 0u64, si))
+  }
+  if (strStartsWith(path, "--")) {
+    val resolved = theme.resolve(null, singleStrBuf(path), THEME_INLINE) ?: return null
+    return if (modifier.len > 0u64) { withAlpha(resolved, modifier) } else { resolved }
+  }
+  val parts = splitLegacyKeyPath(path)
+  if (parts.len == 0u64) { return null }
+  val head = parts[0].share()
+
+  // Special v3 `spacing.N` fallback via `--spacing * N`
+  if (head == "spacing" && parts.len == 2u64) {
+    val mult = parts[1].share()
+    val direct = theme.resolve(mult.share(), singleStrBuf("--spacing"), THEME_INLINE)
+    if (direct != null) { return direct }
+    val sp = theme.resolve(null, singleStrBuf("--spacing"), THEME_INLINE)
+    if (sp != null && isQuarterStep(mult)) {
+      val spVal = sp
+      return "calc(${spVal} * ${mult})"
+    }
+  }
+
+  val mappedHead = mapOldNamespace(head)
+  var endLen = parts.len
+  if (endLen > 1u64 && parts[endLen - 1u64] == "DEFAULT") {
+    endLen = endLen - 1u64
+  }
   var sb = strBuf()
   sb.pushStr("--")
-  for (i in 0u64 until parts.len) {
-    if (i > 0u64) { sb.pushByte(45u8) }
-    sb.pushStr(parts[i])
+  sb.pushStr(mappedHead)
+  var restBuf = Buf<String>()
+  for (i in 1u64 until endLen) {
+    val part = parts[i].share()
+    restBuf.push(part.share())
+    val conv = if (part == "1" && i + 1u64 < endLen) { "" }
+               else if (part == "lineHeight" || strStartsWith(part, "-")) { camelToKebab(part) }
+               else { strReplaceAll(part, ".", "_") }
+    sb.pushByte(45u8)
+    sb.pushStr(conv)
   }
   val key = sb.intoString()
-  var ns = Buf<String>()
-  ns.push(key)
-  theme.resolve(null, ns, if (forceInline) { THEME_INLINE } else { 0u32 })
+  val cssResolved = theme.resolve(null, singleStrBuf(key), THEME_INLINE)
+  val resolved = if (cssResolved != null) {
+    cssResolved
+  } else {
+    val restKey = strJoin(restBuf, ".")
+    resolveLegacyDefaultTheme(head, restKey) ?: return null
+  }
+  if (modifier.len > 0u64) {
+    return withAlpha(resolved, modifier)
+  }
+  resolved
+}
+
+// Upstream `css-functions.ts:injectFallbackForInitialFallback`
+private fun injectFallbackOnValNode(va: &mut ValArena, id: U64, fallback: &String, fuel: U64) decreases (fuel) {
+  if (fuel == 0u64) { return }
+  val node = va.nodes[id].share()
+  if (node.kind == ValKind.Func) {
+    if (node.value == "var" || node.value == "theme" || node.value == "--theme") {
+      if (node.children.len == 1u64) {
+        val wid = va.addNode(ValKind.Word, ", ${fallback}")
+        va.pushChild(id, wid)
+      } else if (node.children.len > 1u64) {
+        val lastId = node.children[node.children.len - 1u64]
+        val lastNode = va.nodes[lastId].share()
+        if (lastNode.kind == ValKind.Word && lastNode.value == "initial") {
+          va.nodes[lastId] = ValNode(ValKind.Word, fallback.share(), Buf<U64>())
+        }
+      }
+    }
+    val curKids = va.nodes[id].children.share()
+    for (ci in 0u64 until curKids.len) {
+      injectFallbackOnValNode(va, curKids[ci], fallback, fuel - 1u64)
+    }
+  }
+}
+
+private fun injectFallbackForInitial(resolved: &String, fallback: &String): String {
+  var va = valArena()
+  val root = parseCssValue(va, resolved)
+  for (i in 0u64 until root.len) {
+    injectFallbackOnValNode(va, root[i], fallback, 32u64)
+  }
+  valListToCss(va, root)
 }
 
 // Substitute `--theme(...)`, `--alpha(...)`, `--spacing(...)`, `theme(...)` in a CSS value string!
-fun evalCssFunctions(input: &String, theme: &Theme, forceInline: Bool, fuel: U64): String decreases (fuel) {
-  if (fuel == 0u64) { return input.share() }
+fun evalCssFunctionsChecked(
+  input: &String,
+  theme: &Theme,
+  forceInline: Bool,
+  fuel: U64,
+): Result<String, String> decreases (fuel) {
+  if (fuel == 0u64) { return Ok(input.share()) }
   if (!strContains(input, "--theme(") && !strContains(input, "--alpha(") &&
       !strContains(input, "--spacing(") && !strContains(input, "theme(")) {
-    return input.share()
+    return Ok(input.share())
   }
   var va = valArena()
   val root = parseCssValue(va, input)
   var out = strBufCap(input.len)
   for (i in 0u64 until root.len) {
-    evalValNode(va, root[i], theme, forceInline, out, fuel - 1u64)
+    val _r = evalValNodeChecked(va, root[i], theme, forceInline, out, fuel - 1u64)?
   }
-  out.intoString()
+  Ok(out.intoString())
 }
 
-private fun evalValNode(
+fun evalCssFunctions(input: &String, theme: &Theme, forceInline: Bool, fuel: U64): String {
+  val res = evalCssFunctionsChecked(input, theme, forceInline, fuel)
+  when (res) {
+    is Ok -> res.value.share()
+    is Err -> input.share()
+  }
+}
+
+private fun evalValNodeChecked(
   va: &ValArena,
   id: U64,
   theme: &Theme,
   forceInline: Bool,
   out: &mut StrBuf,
   fuel: U64,
-) decreases (fuel) {
-  if (fuel == 0u64) { return }
+): Result<U64, String> decreases (fuel) {
+  if (fuel == 0u64) { return Ok(0u64) }
   val node = va.nodes[id].share()
   when (node.kind) {
     ValKind.Word -> out.pushStr(node.value)
     ValKind.Sep -> out.pushStr(node.value)
     ValKind.Func -> {
       val fnName = node.value.share()
-      if (fnName == "--theme" || fnName == "theme") {
-        val rawArg = valListToCss(va, node.children)
+      if (fnName == "--theme") {
+        val rawArg = strTrim(valListToCss(va, node.children))
         val segs = segment(rawArg, 44u8)
-        if (segs.len >= 1u64) {
-          val firstPart = strTrim(segs[0])
-          var inlineFlag = forceInline
-          var keyPart = firstPart.share()
-          if (strEndsWith(firstPart, " inline")) {
-            inlineFlag = true
-            keyPart = strTrim(strSlice(firstPart, 0u64, firstPart.len - 7u64))
-          }
-          val fallback = if (segs.len >= 2u64) {
-            var fbParts = Buf<String>()
-            for (fi in 1u64 until segs.len) { fbParts.push(segs[fi].share()) }
-            strTrim(strJoin(fbParts, ","))
-          } else { "" }
-          val resolved = resolveThemeDotPath(keyPart, theme, inlineFlag)
-          if (resolved != null) {
-            val recursed = evalCssFunctions(resolved, theme, inlineFlag, fuel - 1u64)
+        val firstPart = if (segs.len >= 1u64) { strTrim(segs[0]) } else { "" }
+        if (!strStartsWith(firstPart, "--")) {
+          return Err("The --theme(…) function can only be used with CSS variables from your theme.")
+        }
+        var inlineFlag = forceInline
+        var keyPart = firstPart.share()
+        if (strEndsWith(firstPart, " inline")) {
+          inlineFlag = true
+          keyPart = strTrim(strSlice(firstPart, 0u64, firstPart.len - 7u64))
+        }
+        val hasFallback = segs.len >= 2u64
+        val fallback = if (hasFallback) {
+          var fbParts = Buf<String>()
+          for (fi in 1u64 until segs.len) { fbParts.push(strTrim(segs[fi])) }
+          strJoin(fbParts, ", ")
+        } else { "" }
+
+        val resolved = resolveThemeVarWithOptionalAlpha(keyPart, theme, inlineFlag)
+        if (resolved == null) {
+          if (hasFallback) {
+            val recursed = evalCssFunctionsChecked(fallback, theme, forceInline, fuel - 1u64)?
             out.pushStr(recursed)
-            return
+            return Ok(0u64)
           }
-          if (fallback.len > 0u64) {
-            val recursed = evalCssFunctions(fallback, theme, forceInline, fuel - 1u64)
-            out.pushStr(recursed)
-            return
+          return Err("Could not resolve value for theme function: `theme(${keyPart})`. Consider checking if the variable name is correct or provide a fallback value to silence this error.")
+        }
+        val resStr = resolved
+        var finalExpr = resStr.share()
+        if (hasFallback && fallback != "initial") {
+          if (resStr == "initial") {
+            finalExpr = fallback.share()
+          } else if (strStartsWith(resStr, "var(") || strStartsWith(resStr, "theme(") || strStartsWith(resStr, "--theme(")) {
+            finalExpr = injectFallbackForInitial(resStr, fallback)
           }
         }
+        val recursed = evalCssFunctionsChecked(finalExpr, theme, forceInline, fuel - 1u64)?
+        out.pushStr(recursed)
+        return Ok(0u64)
+      } else if (fnName == "theme") {
+        val rawArg = strTrim(valListToCss(va, node.children))
+        val segs = segment(rawArg, 44u8)
+        val firstPart = if (segs.len >= 1u64) { strTrim(segs[0]) } else { "" }
+        val hasFallback = segs.len >= 2u64
+        val fallback = if (hasFallback) {
+          var fbParts = Buf<String>()
+          for (fi in 1u64 until segs.len) { fbParts.push(strTrim(segs[fi])) }
+          strJoin(fbParts, ", ")
+        } else { "" }
+        val resolved = resolveLegacyThemePath(firstPart, theme)
+        if (resolved != null) {
+          val recursed = evalCssFunctionsChecked(resolved, theme, forceInline, fuel - 1u64)?
+          out.pushStr(recursed)
+          return Ok(0u64)
+        }
+        if (hasFallback) {
+          val recursed = evalCssFunctionsChecked(fallback, theme, forceInline, fuel - 1u64)?
+          out.pushStr(recursed)
+          return Ok(0u64)
+        }
+        return Err("Could not resolve value for theme function: `theme(${firstPart})`. Consider checking if the path is correct or provide a fallback value to silence this error.")
       } else if (fnName == "--alpha") {
-        val rawArg = evalCssFunctions(valListToCss(va, node.children), theme, forceInline, fuel - 1u64)
-        val slash = strFindByte(rawArg, 47u8, 0u64)
-        if (slash != null) {
-          val col = strTrim(strSlice(rawArg, 0u64, slash))
-          val alp = strTrim(strSlice(rawArg, slash + 1u64, rawArg.len))
-          out.pushStr(withAlpha(col, alp))
-          return
+        val rawArg = strTrim(valListToCss(va, node.children))
+        val argSegs = segment(rawArg, 44u8)
+        val firstArg = if (argSegs.len >= 1u64) {
+          evalCssFunctionsChecked(strTrim(argSegs[0]), theme, forceInline, fuel - 1u64)?
+        } else { "" }
+        val slashParts = segment(firstArg, 47u8)
+        val col = if (slashParts.len >= 1u64) { strTrim(slashParts[0]) } else { "" }
+        val alp = if (slashParts.len >= 2u64) { strTrim(slashParts[1]) } else { "" }
+        if (col.len == 0u64 || alp.len == 0u64 || slashParts.len > 2u64) {
+          val cHint = if (col.len > 0u64) { col } else { "var(--my-color)" }
+          val aHint = if (alp.len > 0u64) { alp } else { "50%" }
+          return Err("The --alpha(…) function requires a color and an alpha value, e.g.: `--alpha(${cHint} / ${aHint})`")
         }
+        if (argSegs.len > 1u64) {
+          return Err("The --alpha(…) function only accepts one argument, e.g.: `--alpha(${col} / ${alp})`")
+        }
+        out.pushStr(withAlpha(col, alp))
+        return Ok(0u64)
       } else if (fnName == "--spacing") {
-        val rawArg = strTrim(evalCssFunctions(valListToCss(va, node.children), theme, forceInline, fuel - 1u64))
-        val sp = theme.resolve(null, singleStrBuf("--spacing"), if (forceInline) { THEME_INLINE } else { 0u32 })
-        if (sp != null && rawArg.len > 0u64) {
-          val spVal = sp
-          out.pushStr("calc(${spVal} * ${rawArg})")
-          return
+        val rawArg = strTrim(valListToCss(va, node.children))
+        if (rawArg.len == 0u64) {
+          return Err("The --spacing(…) function requires an argument, but received none.")
         }
+        val argSegs = segment(rawArg, 44u8)
+        if (argSegs.len > 1u64) {
+          val cnt = u64ToStr(argSegs.len)
+          return Err("The --spacing(…) function only accepts a single argument, but received ${cnt}.")
+        }
+        val evaledArg = strTrim(evalCssFunctionsChecked(argSegs[0], theme, forceInline, fuel - 1u64)?)
+        val sp = theme.resolve(null, singleStrBuf("--spacing"), 0u32)
+        if (sp == null) {
+          return Err("The --spacing(…) function requires that the `--spacing` theme variable exists, but it was not found.")
+        }
+        val spVal = sp
+        out.pushStr("calc(${spVal} * ${evaledArg})")
+        return Ok(0u64)
       }
       // Regular CSS function: preserve and recurse into arguments
       out.pushStr(fnName)
       out.pushByte(40u8)
       for (ci in 0u64 until node.children.len) {
-        evalValNode(va, node.children[ci], theme, forceInline, out, fuel - 1u64)
+        val _c = evalValNodeChecked(va, node.children[ci], theme, forceInline, out, fuel - 1u64)?
       }
       out.pushByte(41u8)
     }
   }
+  Ok(0u64)
 }
 
 private fun singleStrBuf(s: String): Buf<String> {
@@ -509,63 +1162,239 @@ private fun singleStrBuf(s: String): Buf<String> {
 
 // ---- Step 4: Custom `@utility` Compilation (`--value(...)`, `--modifier(...)`) ----
 
+// Normalize an argument inside `--value(...)` / `--modifier(...)` matching upstream `createCssUtility`:
+// - `\*` -> `*`
+// - `--foo --bar` -> `--foo-*--bar`
+// - remove spaces (outside quotes)
+// - collapse multiple `-*` into single `-*`
+// - append `-*` to bare `--ns`
+private fun normalizeUtilitySpecArg(raw: &String): String {
+  val trimmed = strTrim(raw)
+  if (isQuotedStr(trimmed)) { return trimmed }
+  var s = strReplaceAll(trimmed, "\\*", "*")
+  // Handle `--foo --bar` -> `--foo-*--bar` before stripping whitespace
+  if (strStartsWith(s, "--")) {
+    val b = s.utf8
+    val n = b.len
+    var built = strBufCap(n + 4u64)
+    var i = 0u64
+    while (i < n) decreases (n - i) {
+      if (isAsciiWs(b[i])) {
+        var j = i
+        while (j < n && isAsciiWs(b[j])) decreases (n - j) { j = j + 1u64 }
+        if (j + 1u64 < n && b[j] == 45u8 && b[j + 1u64] == 45u8) {
+          built.pushStr("-*")
+        }
+        i = j
+      } else {
+        built.pushByte(b[i])
+        i = i + 1u64
+      }
+    }
+    s = built.intoString()
+    var repGuard = 32u64
+    while (strContains(s, "-*-*") && repGuard > 0u64) decreases (repGuard) {
+      repGuard = repGuard - 1u64
+      val next = strReplaceAll(s, "-*-*", "-*")
+      if (next == s) { break }
+      s = next
+    }
+    if (!strContains(s, "-*")) {
+      s = "${s}-*"
+    }
+    return s
+  }
+  // Strip whitespace inside e.g. `[ *]` -> `[*]`
+  val b = s.utf8
+  var out = strBufCap(b.len)
+  for (i in 0u64 until b.len) {
+    if (!isAsciiWs(b[i])) { out.pushByte(b[i]) }
+  }
+  out.intoString()
+}
+
+data UtilValRes(val matched: Bool, val value: String, val isRatio: Bool)
+
 private fun evalUtilitySpecialFn(
   argStr: &String,
   cv: &CandValue,
   mod: &CandModifier,
   isModFn: Bool,
   theme: &Theme,
-): String? {
+): UtilValRes {
   val specs = segment(argStr, 44u8)
   for (i in 0u64 until specs.len) {
-    val sp = strTrim(specs[i])
+    val sp = normalizeUtilitySpecArg(specs[i])
     if (isModFn) {
-      if (mod.kind == ModKind.None) { return null }
-      if (strStartsWith(sp, "\"") || strStartsWith(sp, "'")) {
-        val lit = stripQuotes(sp)
-        if (mod.kind == ModKind.Named && mod.value == lit) { return lit }
+      if (mod.kind == ModKind.None) { return UtilValRes(false, "", false) }
+      if (isQuotedStr(sp)) {
+        val lit = strSlice(sp, 1u64, sp.len - 1u64)
+        if (mod.kind == ModKind.Named && mod.value == lit) { return UtilValRes(true, lit, false) }
       } else if (strStartsWith(sp, "--")) {
         if (mod.kind == ModKind.Named) {
-          val res = theme.resolveOne(mod.value.share(), sp)
-          if (res != null) { return res }
+          if (strEndsWith(sp, "-*")) {
+            val ns = strSlice(sp, 0u64, sp.len - 2u64)
+            val res = theme.resolveOne(mod.value.share(), ns)
+            if (res != null) { return UtilValRes(true, res, false) }
+          } else {
+            val starIdx = strFind(sp, "-*", 0u64)
+            if (starIdx != null) {
+              val ns = strSlice(sp, 0u64, starIdx)
+              val subKey = strSlice(sp, starIdx + 2u64, sp.len)
+              val rw = theme.resolveWith(mod.value, singleStrBuf(ns), singleStrBuf(subKey.share()))
+              if (rw.found) {
+                val sub = rw.getExtra(subKey)
+                if (sub != null) { return UtilValRes(true, sub, false) }
+              }
+            }
+          }
         }
       } else if (strStartsWith(sp, "[") && strEndsWith(sp, "]")) {
         if (mod.kind == ModKind.Arbitrary) {
           val dt = strSlice(sp, 1u64, sp.len - 1u64)
-          if (dt == "*" || matchesDataType(mod.value, dt)) { return mod.value.share() }
+          if (dt == "*" || inferDataType(mod.value, dt) != null) {
+            return UtilValRes(true, mod.value.share(), false)
+          }
         }
       } else if (mod.kind == ModKind.Named) {
-        if (sp == "integer" && isNonNegInt(mod.value)) { return mod.value.share() }
-        if (sp == "number" && isCssNumber(mod.value)) { return mod.value.share() }
-        if (sp == "percentage" && isQuarterStep(mod.value)) { return "${mod.value}%" }
+        if (sp == "integer" && isNonNegInt(mod.value)) {
+          return UtilValRes(true, mod.value.share(), false)
+        }
+        if (sp == "number" && isQuarterStep(mod.value)) {
+          return UtilValRes(true, mod.value.share(), false)
+        }
+        if (sp == "percentage" && strEndsWith(mod.value, "%") && mod.value.len >= 2u64) {
+          val numPart = strSlice(mod.value, 0u64, mod.value.len - 1u64)
+          if (isNonNegInt(numPart)) {
+            return UtilValRes(true, mod.value.share(), false)
+          }
+        }
       }
     } else {
-      if (cv.kind == CandValKind.None) { return null }
-      if (strStartsWith(sp, "\"") || strStartsWith(sp, "'")) {
-        val lit = stripQuotes(sp)
-        if (cv.kind == CandValKind.Named && cv.value == lit) { return lit }
+      if (cv.kind == CandValKind.None) { return UtilValRes(false, "", false) }
+      if (isQuotedStr(sp)) {
+        val lit = strSlice(sp, 1u64, sp.len - 1u64)
+        if (cv.kind == CandValKind.Named && cv.value == lit) { return UtilValRes(true, lit, false) }
       } else if (strStartsWith(sp, "--")) {
         if (cv.kind == CandValKind.Named) {
-          val key = if (cv.fraction.len > 0u64) { cv.fraction.share() } else { cv.value.share() }
-          val res = theme.resolveOne(key, sp)
-          if (res != null) { return res }
+          if (strEndsWith(sp, "-*")) {
+            val ns = strSlice(sp, 0u64, sp.len - 2u64)
+            val res = theme.resolveOne(cv.value.share(), ns)
+            if (res != null) { return UtilValRes(true, res, false) }
+          } else {
+            val starIdx = strFind(sp, "-*", 0u64)
+            if (starIdx != null) {
+              val ns = strSlice(sp, 0u64, starIdx)
+              val subKey = strSlice(sp, starIdx + 2u64, sp.len)
+              val rw = theme.resolveWith(cv.value, singleStrBuf(ns), singleStrBuf(subKey.share()))
+              if (rw.found) {
+                val sub = rw.getExtra(subKey)
+                if (sub != null) { return UtilValRes(true, sub, false) }
+              }
+            }
+          }
         }
       } else if (strStartsWith(sp, "[") && strEndsWith(sp, "]")) {
         if (cv.kind == CandValKind.Arbitrary) {
           val dt = strSlice(sp, 1u64, sp.len - 1u64)
-          if (dt == "*" || (cv.dataType.len > 0u64 && cv.dataType == dt) || matchesDataType(cv.value, dt)) {
-            return cv.value.share()
+          if (dt == "*") {
+            return UtilValRes(true, cv.value.share(), false)
+          }
+          if (cv.dataType.len > 0u64) {
+            if (cv.dataType == dt) {
+              return UtilValRes(true, cv.value.share(), false)
+            }
+          } else if (inferDataType(cv.value, dt) != null) {
+            return UtilValRes(true, cv.value.share(), false)
           }
         }
       } else if (cv.kind == CandValKind.Named) {
-        if (sp == "integer" && isNonNegInt(cv.value)) { return cv.value.share() }
-        if (sp == "number" && isCssNumber(cv.value)) { return cv.value.share() }
-        if (sp == "percentage" && isQuarterStep(cv.value)) { return "${cv.value}%" }
-        if (sp == "ratio" && cv.fraction.len > 0u64) { return cv.fraction.share() }
+        if (sp == "integer" && isNonNegInt(cv.value)) {
+          return UtilValRes(true, cv.value.share(), false)
+        }
+        if (sp == "number" && isQuarterStep(cv.value)) {
+          return UtilValRes(true, cv.value.share(), false)
+        }
+        if (sp == "percentage" && strEndsWith(cv.value, "%") && cv.value.len >= 2u64) {
+          val numPart = strSlice(cv.value, 0u64, cv.value.len - 1u64)
+          if (isNonNegInt(numPart)) {
+            return UtilValRes(true, cv.value.share(), false)
+          }
+        }
+        if (sp == "ratio" && cv.fraction.len > 0u64) {
+          val slash = strFindByte(cv.fraction, 47u8, 0u64)
+          if (slash != null) {
+            val lhs = strSlice(cv.fraction, 0u64, slash)
+            val rhs = strSlice(cv.fraction, slash + 1u64, cv.fraction.len)
+            if (isNonNegInt(lhs) && isNonNegInt(rhs)) {
+              return UtilValRes(true, cv.fraction.share(), true)
+            }
+          }
+        }
       }
     }
   }
-  null
+  UtilValRes(false, "", false)
+}
+
+// Track state across all declarations in one functional `@utility` invocation (matching upstream `createCssUtility`)
+data FuncUtilEvalFlags(
+  val usedVal: Bool,
+  val resolvedVal: Bool,
+  val usedMod: Bool,
+  val resolvedMod: Bool,
+  val resolvedRatio: Bool,
+)
+
+private fun substUtilValNode(
+  va: &ValArena,
+  id: U64,
+  cv: &CandValue,
+  mod: &CandModifier,
+  theme: &Theme,
+  out: &mut StrBuf,
+  declUsedNonRatioVal: &mut Bool,
+  declUsedRatioVal: &mut Bool,
+  flags: &mut FuncUtilEvalFlags,
+  fuel: U64,
+): Bool decreases (fuel) {
+  if (fuel == 0u64) { return true }
+  val node = va.nodes[id].share()
+  when (node.kind) {
+    ValKind.Word -> { out.pushStr(node.value); true }
+    ValKind.Sep -> { out.pushStr(node.value); true }
+    ValKind.Func -> {
+      if (node.value == "--value") {
+        flags = flags.copy(usedVal = true)
+        val args = valListToCss(va, node.children)
+        val res = evalUtilitySpecialFn(args, cv, mod, false, theme)
+        if (!res.matched) { return false }
+        flags = flags.copy(resolvedVal = true, resolvedRatio = flags.resolvedRatio || res.isRatio)
+        if (res.isRatio) { declUsedRatioVal = true } else { declUsedNonRatioVal = true }
+        out.pushStr(res.value)
+        return true
+      }
+      if (node.value == "--modifier") {
+        if (mod.kind == ModKind.None) { return false }
+        flags = flags.copy(usedMod = true)
+        val args = valListToCss(va, node.children)
+        val res = evalUtilitySpecialFn(args, cv, mod, true, theme)
+        if (!res.matched) { return false }
+        flags = flags.copy(resolvedMod = true)
+        out.pushStr(res.value)
+        return true
+      }
+      out.pushStr(node.value)
+      out.pushByte(40u8)
+      for (ci in 0u64 until node.children.len) {
+        if (!substUtilValNode(va, node.children[ci], cv, mod, theme, out, declUsedNonRatioVal, declUsedRatioVal, flags, fuel - 1u64)) {
+          return false
+        }
+      }
+      out.pushByte(41u8)
+      true
+    }
+  }
 }
 
 private fun substituteUtilityValueExpr(
@@ -573,6 +1402,9 @@ private fun substituteUtilityValueExpr(
   cv: &CandValue,
   mod: &CandModifier,
   theme: &Theme,
+  declUsedNonRatioVal: &mut Bool,
+  declUsedRatioVal: &mut Bool,
+  flags: &mut FuncUtilEvalFlags,
 ): (Bool, String) {
   if (!strContains(raw, "--value(") && !strContains(raw, "--modifier(")) {
     return (true, raw.share())
@@ -580,29 +1412,16 @@ private fun substituteUtilityValueExpr(
   var va = valArena()
   val root = parseCssValue(va, raw)
   var out = strBufCap(raw.len)
-  var ok = true
   for (i in 0u64 until root.len) {
-    val node = va.nodes[root[i]].share()
-    if (node.kind == ValKind.Func && (node.value == "--value" || node.value == "--modifier")) {
-      val args = valListToCss(va, node.children)
-      val sub = evalUtilitySpecialFn(args, cv, mod, node.value == "--modifier", theme)
-      if (sub == null) {
-        ok = false
-      } else {
-        out.pushStr(sub)
-      }
-    } else {
-      valListPushOne(va, root[i], out)
+    if (!substUtilValNode(va, root[i], cv, mod, theme, out, declUsedNonRatioVal, declUsedRatioVal, flags, 32u64)) {
+      return (false, "")
     }
   }
-  (ok, out.intoString())
+  (true, out.intoString())
 }
 
-private fun valListPushOne(va: &ValArena, id: U64, out: &mut StrBuf) {
-  var single = Buf<U64>()
-  single.push(id)
-  out.pushStr(valListToCss(va, single))
-}
+// Tag bit on cloned declaration `flags` to mark non-ratio `--value()` decls for removal if ratio resolved
+const DECL_FLAG_NON_RATIO_VAL: U32 = 128u32
 
 private fun cloneCustomUtilityNodes(
   arena: &mut AstArena,
@@ -610,7 +1429,7 @@ private fun cloneCustomUtilityNodes(
   cv: &CandValue,
   mod: &CandModifier,
   theme: &Theme,
-  anyMatched: &mut Bool,
+  flags: &mut FuncUtilEvalFlags,
   fuel: U64,
 ): Buf<U64> decreases (fuel) {
   var out = Buf<U64>()
@@ -619,14 +1438,17 @@ private fun cloneCustomUtilityNodes(
     val id = nodeIds[i]
     val node = arena.nodes[id].share()
     if (node.kind == NodeKind.Declaration) {
-      val hasSpec = strContains(node.value, "--value(") || strContains(node.value, "--modifier(")
-      val (ok, newVal) = substituteUtilityValueExpr(node.value, cv, mod, theme)
+      var usedNonRatio = false
+      var usedRatio = false
+      val (ok, newVal) = substituteUtilityValueExpr(node.value, cv, mod, theme, usedNonRatio, usedRatio, flags)
       if (ok) {
-        if (hasSpec) { anyMatched = true }
-        out.push(arena.addDecl(node.name.share(), newVal, node.important))
+        val did = arena.nodes.len
+        val dFlags = if (usedNonRatio && !usedRatio) { DECL_FLAG_NON_RATIO_VAL } else { 0u32 }
+        arena.nodes.push(AstNode(NodeKind.Declaration, node.name.share(), newVal, node.important, dFlags, Buf<U64>()))
+        out.push(did)
       }
     } else if (node.kind == NodeKind.Rule || node.kind == NodeKind.AtRule) {
-      val kids = cloneCustomUtilityNodes(arena, node.children, cv, mod, theme, anyMatched, fuel - 1u64)
+      val kids = cloneCustomUtilityNodes(arena, node.children, cv, mod, theme, flags, fuel - 1u64)
       if (kids.len > 0u64) {
         val nid = arena.nodes.len
         arena.nodes.push(AstNode(node.kind, node.name.share(), node.value.share(), false, 0u32, kids))
@@ -634,6 +1456,29 @@ private fun cloneCustomUtilityNodes(
       }
     } else {
       out.push(arena.cloneNode(id, 32u64))
+    }
+  }
+  out
+}
+
+private fun stripNonRatioDecls(arena: &mut AstArena, nodeIds: &Buf<U64>, fuel: U64): Buf<U64> decreases (fuel) {
+  var out = Buf<U64>()
+  if (fuel == 0u64) { return out }
+  for (i in 0u64 until nodeIds.len) {
+    val id = nodeIds[i]
+    val node = arena.nodes[id].share()
+    if (node.kind == NodeKind.Declaration) {
+      if ((node.flags & DECL_FLAG_NON_RATIO_VAL) == 0u32) {
+        out.push(id)
+      }
+    } else if (node.kind == NodeKind.Rule || node.kind == NodeKind.AtRule) {
+      val kids = stripNonRatioDecls(arena, node.children, fuel - 1u64)
+      if (kids.len > 0u64) {
+        arena.setChildren(id, kids)
+        out.push(id)
+      }
+    } else {
+      out.push(id)
     }
   }
   out
@@ -656,73 +1501,113 @@ private fun markImportantTree(arena: &mut AstArena, nodeIds: &Buf<U64>, fuel: U6
   }
 }
 
-private fun expandFunctionsOnTree(arena: &mut AstArena, nodeIds: &Buf<U64>, theme: &Theme, fuel: U64) decreases (fuel) {
-  if (fuel == 0u64) { return }
+private fun expandFunctionsOnTreeChecked(
+  arena: &mut AstArena,
+  nodeIds: &Buf<U64>,
+  theme: &Theme,
+  fuel: U64,
+): Result<U64, String> decreases (fuel) {
+  if (fuel == 0u64) { return Ok(0u64) }
   for (i in 0u64 until nodeIds.len) {
     val id = nodeIds[i]
     val node = arena.nodes[id].share()
     if (node.kind == NodeKind.Declaration) {
-      val nv = evalCssFunctions(node.value, theme, false, 16u64)
+      val nv = evalCssFunctionsChecked(node.value, theme, false, 16u64)?
       if (nv != node.value) { arena.setNodeValue(id, nv) }
     } else if (node.kind == NodeKind.AtRule) {
       if (node.name == "@media" || node.name == "@container" || node.name == "@supports" || node.name == "@custom-media") {
-        val np = evalCssFunctions(node.value, theme, true, 16u64)
+        val np = evalCssFunctionsChecked(node.value, theme, true, 16u64)?
         if (np != node.value) { arena.setNodeValue(id, np) }
       }
-      expandFunctionsOnTree(arena, node.children, theme, fuel - 1u64)
+      val _r = expandFunctionsOnTreeChecked(arena, node.children, theme, fuel - 1u64)?
     } else if (node.kind == NodeKind.Rule || node.kind == NodeKind.Context || node.kind == NodeKind.AtRoot) {
-      expandFunctionsOnTree(arena, node.children, theme, fuel - 1u64)
+      val _r = expandFunctionsOnTreeChecked(arena, node.children, theme, fuel - 1u64)?
     }
   }
+  Ok(0u64)
 }
 
-// Compile one Candidate into its body nodes (before wrapping in `.className` and variants)
-private fun compileCandidateBody(st: &mut CompileState, cand: &Candidate): Buf<U64>? {
+// Compile one Candidate into 0 or more body node lists (built-in + every matching custom `@utility`)
+private fun compileCandidateBodies(st: &mut CompileState, cand: &Candidate): Buf<Buf<U64>> {
+  var bodies = Buf<Buf<U64>>()
   val th = st.theme.share()
   when (cand.kind) {
     CandKind.Arbitrary -> {
       val valStr = if (cand.modifier.kind != ModKind.None) {
-        withModifierOpacity(cand.arbValue, cand.modifier, th) ?: return null
+        withModifierOpacity(cand.arbValue, cand.modifier, th) ?: return bodies
       } else {
         cand.arbValue.share()
       }
-      return decl1(st.arena, cand.property.share(), valStr)
+      bodies.push(decl1(st.arena, cand.property.share(), valStr))
+      return bodies
     }
     CandKind.Static -> {
-      // Custom @utility takes precedence over built-in
-      val cidx = mapU64Get(st.customStaticIdx, cand.root)
-      if (cidx != null) {
-        val def = st.customUtils[cidx].share()
-        return st.arena.cloneList(def.astNodes)
+      val builtin = compileBuiltinStatic(cand.root, th, st.arena)
+      if (builtin != null) {
+        bodies.push(builtin)
       }
-      return compileBuiltinStatic(cand.root, th, st.arena)
-    }
-    CandKind.Functional -> {
-      val cidx = mapU64Get(st.customFuncIdx, cand.root)
-      if (cidx != null) {
-        val def = st.customUtils[cidx].share()
-        var matched = false
-        val body = cloneCustomUtilityNodes(st.arena, def.astNodes, cand.value, cand.modifier, th, matched, 32u64)
-        if (matched && body.len > 0u64) {
-          return body
+      val cidxOpt = mapU64Get(st.customStaticIdx, cand.root)
+      if (cidxOpt != null) {
+        var curIdx = cidxOpt
+        var guard = 64u64
+        while (curIdx != NO_NODE && curIdx < st.customUtils.len && guard > 0u64) decreases (guard) {
+          guard = guard - 1u64
+          val def = st.customUtils[curIdx].share()
+          bodies.push(st.arena.cloneList(def.astNodes))
+          curIdx = def.nextIdx
         }
       }
-      return compileBuiltinFunctional(cand, th, st.arena)
+      return bodies
+    }
+    CandKind.Functional -> {
+      val builtin = compileBuiltinFunctional(cand, th, st.arena)
+      if (builtin != null) {
+        bodies.push(builtin)
+      }
+      val cidxOpt = mapU64Get(st.customFuncIdx, cand.root)
+      if (cidxOpt != null && cand.value.kind != CandValKind.None) {
+        // Walk linked list of custom functional `@utility` defs in declaration order
+        var curIdx = cidxOpt
+        var guard = 64u64
+        while (curIdx != NO_NODE && curIdx < st.customUtils.len && guard > 0u64) decreases (guard) {
+          guard = guard - 1u64
+          val def = st.customUtils[curIdx].share()
+          var flags = FuncUtilEvalFlags(false, false, false, false, false)
+          var body = cloneCustomUtilityNodes(st.arena, def.astNodes, cand.value, cand.modifier, th, flags, 32u64)
+          val valid =
+            !(flags.usedVal && !flags.resolvedVal) &&
+            !(flags.usedMod && !flags.resolvedMod) &&
+            !(flags.resolvedRatio && flags.resolvedMod) &&
+            !(cand.modifier.kind != ModKind.None && !flags.resolvedRatio && !flags.resolvedMod) &&
+            body.len > 0u64
+          if (valid) {
+            if (flags.resolvedRatio) {
+              body = stripNonRatioDecls(st.arena, body, 32u64)
+            }
+            if (body.len > 0u64) {
+              bodies.push(body)
+            }
+          }
+          curIdx = def.nextIdx
+        }
+      }
+      return bodies
     }
   }
 }
 
 data CompiledRaw(val ruleId: U64, val variants: Buf<U64>)
 
-// Compile a raw candidate string into a top-level `.class { ... }` AST rule (plus metadata)
+// Compile a raw candidate string into 0 or more top-level `.class { ... }` AST rules
 private fun compileRawCandidate(
   st: &mut CompileState,
   raw: &String,
   pool: &mut VariantPool,
   respectImportant: Bool,
   fuel: U64,
-): CompiledRaw? decreases (fuel) {
-  if (fuel == 0u64) { return null }
+): Buf<CompiledRaw> {
+  var results = Buf<CompiledRaw>()
+  if (fuel == 0u64) { return results }
   val parsed = parseCandidates(
     raw,
     st.theme.prefix,
@@ -733,77 +1618,87 @@ private fun compileRawCandidate(
   )
   for (i in 0u64 until parsed.len) {
     val cand = parsed[i].share()
-    val bodyOpt = compileCandidateBody(st, cand)
-    if (bodyOpt != null) {
-      var body = bodyOpt
+    val bodies = compileCandidateBodies(st, cand)
+    if (bodies.len > 0u64) {
       val th = st.theme.share()
       val vr = st.vreg.share()
-      expandFunctionsOnTree(st.arena, body, th, 32u64)
-      body = expandVariantsAndApply(st, body, pool, fuel - 1u64)
-      if (cand.important || (respectImportant && st.meta[META_GLOBAL_IMPORTANT] != 0u64)) {
-        markImportantTree(st.arena, body, 32u64)
-      }
-      // Apply variants innermost-to-outermost (cand.variants is already right-to-left)
-      var wrapped = body
-      var ok = true
-      for (vi in 0u64 until cand.variants.len) {
-        val next = applyVariant(cand.variants[vi], pool, vr, th, st.arena, wrapped.share(), false, 16u64)
-        if (next == null) {
-          ok = false
-          break
+      for (bi in 0u64 until bodies.len) {
+        var body = bodies[bi].share()
+        // Arbitrary values like `text-[--theme(--missing)]` silently invalidate the candidate on error
+        val fnRes = expandFunctionsOnTreeChecked(st.arena, body, th, 32u64)
+        val fnOk = when (fnRes) {
+          is Ok -> true
+          is Err -> false
         }
-        wrapped = next
-      }
-      if (ok) {
-        val clsSel = ".${cssEscape(raw)}"
-        val ruleId = st.arena.addRule(clsSel, wrapped)
-        return CompiledRaw(ruleId, cand.variants.share())
+        if (fnOk) {
+          val varRes = expandAtVariantsTree(st, body, pool, 16u64)
+          val bodyAfterVar = when (varRes) {
+            is Ok -> varRes.value.share()
+            is Err -> Buf<U64>()
+          }
+          val varOk = when (varRes) {
+            is Ok -> true
+            is Err -> false
+          }
+          if (varOk) {
+            body = bodyAfterVar
+            if (cand.important || (respectImportant && st.meta[META_GLOBAL_IMPORTANT] != 0u64)) {
+              markImportantTree(st.arena, body, 32u64)
+            }
+            // Apply variants innermost-to-outermost (cand.variants is already right-to-left)
+            var wrapped = body
+            var ok = true
+            for (vi in 0u64 until cand.variants.len) {
+              val next = applyVariant(cand.variants[vi], pool, vr, th, st.arena, wrapped.share(), false, 16u64)
+              if (next == null) {
+                ok = false
+                break
+              }
+              wrapped = next
+            }
+            if (ok) {
+              val clsSel = ".${cssEscape(raw)}"
+              val ruleId = st.arena.addRule(clsSel, wrapped)
+              results.push(CompiledRaw(ruleId, cand.variants.share()))
+            }
+          }
+        }
       }
     }
   }
-  null
+  results
 }
 
-// Expand `@variant` and `@apply` directives on a list of AST nodes
-private fun expandVariantsAndApply(
+// ---- Step 5b: `@variant` Expansion & Topological `@custom-variant` Registration ----
+
+private fun expandAtVariantsTree(
   st: &mut CompileState,
   nodeIds: &Buf<U64>,
   pool: &mut VariantPool,
   fuel: U64,
-): Buf<U64> decreases (fuel) {
+): Result<Buf<U64>, String> decreases (fuel) {
   var out = Buf<U64>()
-  if (fuel == 0u64) { return nodeIds.share() }
+  if (fuel == 0u64) { return Ok(nodeIds.share()) }
   for (i in 0u64 until nodeIds.len) {
     val id = nodeIds[i]
     val node = st.arena.nodes[id].share()
     if (node.kind == NodeKind.AtRule && node.name == "@variant") {
       val vname = strTrim(node.value)
       val vid = parseVariantNode(vname, pool, st.vreg, 16u64)
-      if (vid != null) {
-        val kids = expandVariantsAndApply(st, node.children, pool, fuel - 1u64)
-        val vr = st.vreg.share()
-        val th = st.theme.share()
-        val wrapped = applyVariant(vid, pool, vr, th, st.arena, kids, false, 16u64)
-        if (wrapped != null) {
-          for (wi in 0u64 until wrapped.len) { out.push(wrapped[wi]) }
-        }
+      if (vid == null) {
+        return Err("Cannot use `@variant` with unknown variant: ${vname}")
       }
-    } else if (node.kind == NodeKind.AtRule && node.name == "@apply") {
-      val classes = strSplitWs(node.value)
-      for (ci in 0u64 until classes.len) {
-        val cls = classes[ci].share()
-        val compiled = compileRawCandidate(st, cls, pool, false, fuel - 1u64)
-        if (compiled != null) {
-          val ruleNode = st.arena.nodes[compiled.ruleId].share()
-          // Unwrap outer `.cls` rule and splice its children into enclosing block!
-          for (ki in 0u64 until ruleNode.children.len) {
-            out.push(ruleNode.children[ki])
-          }
-        }
+      val kids = expandAtVariantsTree(st, node.children, pool, fuel - 1u64)?
+      val vr = st.vreg.share()
+      val th = st.theme.share()
+      val wrapped = applyVariant(vid, pool, vr, th, st.arena, kids, false, 16u64)
+      if (wrapped == null) {
+        return Err("Cannot use `@variant` with variant: ${vname}")
       }
+      for (wi in 0u64 until wrapped.len) { out.push(wrapped[wi]) }
     } else if (node.kind == NodeKind.Rule || node.kind == NodeKind.AtRule || node.kind == NodeKind.Context) {
       if (!(node.kind == NodeKind.AtRule && node.name == "@keyframes")) {
-        val kids = expandVariantsAndApply(st, node.children, pool, fuel - 1u64)
+        val kids = expandAtVariantsTree(st, node.children, pool, fuel - 1u64)?
         st.arena.setChildren(id, kids)
       }
       out.push(id)
@@ -811,10 +1706,322 @@ private fun expandVariantsAndApply(
       out.push(id)
     }
   }
-  out
+  Ok(out)
 }
 
-// ---- Step 6: AST Optimization, Variable/Keyframe Pruning & Polyfills (`Te`) ----
+private fun collectAtVariantDeps(arena: &AstArena, nodeIds: &Buf<U64>, out: &mut Buf<String>, fuel: U64) decreases (fuel) {
+  if (fuel == 0u64) { return }
+  for (i in 0u64 until nodeIds.len) {
+    val node = arena.nodes[nodeIds[i]].share()
+    if (node.kind == NodeKind.AtRule && node.name == "@variant") {
+      out.push(strTrim(node.value))
+    }
+    if (node.kind == NodeKind.Rule || node.kind == NodeKind.AtRule || node.kind == NodeKind.Context) {
+      collectAtVariantDeps(arena, node.children, out, fuel - 1u64)
+    }
+  }
+}
+
+private fun visitCustomVariantTopo(
+  idx: U64,
+  pending: &Buf<CustomVariantPending>,
+  nameToIdx: &StrIndex,
+  arena: &AstArena,
+  state: &mut Bytes, // 0 = unvisited, 1 = visiting, 2 = done
+  order: &mut Buf<U64>,
+  fuel: U64,
+): Result<U64, String> decreases (fuel) {
+  if (state[idx] == 2u8) { return Ok(0u64) }
+  if (state[idx] == 1u8 || fuel == 0u64) {
+    val cname = pending[idx].name.share()
+    return Err("Circular dependency detected in custom variants involving `${cname}`.")
+  }
+  state[idx] = 1u8
+  val pv = pending[idx].share()
+  if (pv.isAst) {
+    var deps = Buf<String>()
+    collectAtVariantDeps(arena, pv.astNodes, deps, 32u64)
+    for (di in 0u64 until deps.len) {
+      val depIdx = mapU64Get(nameToIdx, deps[di])
+      if (depIdx != null) {
+        val _r = visitCustomVariantTopo(depIdx, pending, nameToIdx, arena, state, order, fuel - 1u64)?
+      }
+    }
+  }
+  state[idx] = 2u8
+  order.push(idx)
+  Ok(0u64)
+}
+
+private fun registerAllCustomVariants(st: &mut CompileState, pool: &mut VariantPool): Result<U64, String> {
+  var builtVreg = createDefaultVariants(st.theme)
+  val n = st.pendingVariants.len
+  var nameToIdx = strIndexNew()
+  for (i in 0u64 until n) {
+    val pvName = st.pendingVariants[i].name.share()
+    builtVreg.reserveCustomOrder(pvName.share())
+    mapU64Set(nameToIdx, pvName, i)
+  }
+  st = CompileState(
+    st.arena.share(), st.theme.share(), builtVreg,
+    st.customUtils.share(), st.customStaticIdx.share(), st.customFuncIdx.share(),
+    st.pendingVariants.share(), st.inlineCandidates.share(), st.invalidCandidates.share(), st.meta.share()
+  )
+  if (n == 0u64) { return Ok(0u64) }
+
+  var visitState = Bytes.zeros(n)
+  var topoOrder = Buf<U64>()
+  for (i in 0u64 until n) {
+    val _r = visitCustomVariantTopo(i, st.pendingVariants, nameToIdx, st.arena, visitState, topoOrder, n + 2u64)?
+  }
+  for (ti in 0u64 until topoOrder.len) {
+    val idx = topoOrder[ti]
+    val pv = st.pendingVariants[idx].share()
+    if (pv.isAst) {
+      val expandedAst = if (astContainsAtRule(st.arena, pv.astNodes, "@variant", 32u64)) {
+        val cloned = st.arena.cloneList(pv.astNodes)
+        expandAtVariantsTree(st, cloned, pool, 16u64)?
+      } else {
+        pv.astNodes.share()
+      }
+      var vr = st.vreg.share()
+      vr.registerCustomAst(pv.name.share(), expandedAst, st.arena)
+      st = CompileState(
+        st.arena.share(), st.theme.share(), vr,
+        st.customUtils.share(), st.customStaticIdx.share(), st.customFuncIdx.share(),
+        st.pendingVariants.share(), st.inlineCandidates.share(), st.invalidCandidates.share(), st.meta.share()
+      )
+    } else {
+      var vr = st.vreg.share()
+      vr.registerCustomSelectors(pv.name.share(), pv.selectors.share())
+      st = CompileState(
+        st.arena.share(), st.theme.share(), vr,
+        st.customUtils.share(), st.customStaticIdx.share(), st.customFuncIdx.share(),
+        st.pendingVariants.share(), st.inlineCandidates.share(), st.invalidCandidates.share(), st.meta.share()
+      )
+    }
+  }
+  Ok(0u64)
+}
+
+// ---- Step 5c: `@apply` Expansion (Canonical Sorting + Error Diagnostics + Topological `@utility`) ----
+
+private fun formatApplyUnknownError(st: &mut CompileState, candidate: &String, pool: &mut VariantPool): String {
+  if (st.theme.prefix.len > 0u64 && !strStartsWith(candidate, "${st.theme.prefix}:")) {
+    return "Cannot apply unprefixed utility class `${candidate}`. Did you mean `${st.theme.prefix}:${candidate}`?"
+  }
+  if (mapU64Contains(st.invalidCandidates, candidate)) {
+    return "Cannot apply utility class `${candidate}` because it has been explicitly disabled."
+  }
+  val segs = segment(candidate, 58u8)
+  if (segs.len > 1u64) {
+    val baseUtil = segs[segs.len - 1u64].share()
+    val startIdx = if (st.theme.prefix.len > 0u64 && segs[0] == st.theme.prefix) { 1u64 } else { 0u64 }
+    val checkUtil = if (st.theme.prefix.len > 0u64) { "${st.theme.prefix}:${baseUtil}" } else { baseUtil }
+    if (compileRawCandidate(st, checkUtil, pool, false, 8u64).len > 0u64) {
+      var badVars = Buf<String>()
+      for (vi in startIdx until segs.len - 1u64) {
+        val vtok = segs[vi].share()
+        val testCand = if (st.theme.prefix.len > 0u64) {
+          "${st.theme.prefix}:${vtok}:[--tw-variant-check:1]"
+        } else {
+          "${vtok}:[--tw-variant-check:1]"
+        }
+        if (compileRawCandidate(st, testCand, pool, false, 8u64).len == 0u64) {
+          badVars.push("`${vtok}`")
+        }
+      }
+      if (badVars.len == 1u64) {
+        return "Cannot apply utility class `${candidate}` because the ${badVars[0]} variant does not exist."
+      }
+      if (badVars.len > 1u64) {
+        val listStr = strJoin(badVars, ", ")
+        return "Cannot apply utility class `${candidate}` because the ${listStr} variants do not exist."
+      }
+    }
+  }
+  if (st.theme.liveCount() == 0u64) {
+    return "Cannot apply unknown utility class `${candidate}`. Are you using CSS modules or similar and missing `@reference`?"
+  }
+  "Cannot apply unknown utility class `${candidate}`"
+}
+
+private fun expandApplyTree(
+  st: &mut CompileState,
+  nodeIds: &Buf<U64>,
+  pool: &mut VariantPool,
+  propOrder: &StrIndex,
+  inKeyframes: Bool,
+  fuel: U64,
+): Result<Buf<U64>, String> decreases (fuel) {
+  var out = Buf<U64>()
+  if (fuel == 0u64) { return Ok(nodeIds.share()) }
+  for (i in 0u64 until nodeIds.len) {
+    val id = nodeIds[i]
+    val node = st.arena.nodes[id].share()
+    if (node.kind == NodeKind.AtRule && node.name == "@apply") {
+      if (inKeyframes) {
+        return Err("You cannot use `@apply` inside `@keyframes`.")
+      }
+      val classes = strSplitWs(node.value)
+      var seen = strIndexNew()
+      var compiled = Buf<CompiledItem>()
+      for (ci in 0u64 until classes.len) {
+        val cls = classes[ci].share()
+        if (!mapU64Contains(seen, cls)) {
+          mapU64Set(seen, cls.share(), 1u64)
+          if (mapU64Contains(st.invalidCandidates, cls)) {
+            return Err("Cannot apply utility class `${cls}` because it has been explicitly disabled.")
+          }
+          val resList = compileRawCandidate(st, cls, pool, false, fuel - 1u64)
+          if (resList.len == 0u64) {
+            return Err(formatApplyUnknownError(st, cls, pool))
+          }
+          for (ri in 0u64 until resList.len) {
+            val res = resList[ri].share()
+            val ruleId = res.ruleId
+            val vids = res.variants.share()
+            val (propIdxs, dCount) = computePropMetrics(st.arena, ruleId, propOrder)
+            compiled.push(CompiledItem(cls.share(), ruleId, vids, Buf<U64>(), propIdxs, dCount))
+          }
+        }
+      }
+      sortCompiledItems(compiled, pool, st.vreg, st.theme)
+      for (ci in 0u64 until compiled.len) {
+        val ruleNode = st.arena.nodes[compiled[ci].nodeId].share()
+        if (ruleNode.kind == NodeKind.Rule) {
+          for (ki in 0u64 until ruleNode.children.len) {
+            out.push(ruleNode.children[ki])
+          }
+        } else {
+          out.push(compiled[ci].nodeId)
+        }
+      }
+    } else if (node.kind == NodeKind.Rule || node.kind == NodeKind.AtRule || node.kind == NodeKind.Context) {
+      val nextKf = inKeyframes || (node.kind == NodeKind.AtRule && node.name == "@keyframes")
+      val kids = expandApplyTree(st, node.children, pool, propOrder, nextKf, fuel - 1u64)?
+      st.arena.setChildren(id, kids)
+      out.push(id)
+    } else {
+      out.push(id)
+    }
+  }
+  Ok(out)
+}
+
+private fun collectApplyDepsInAst(
+  st: &CompileState,
+  nodeIds: &Buf<U64>,
+  pool: &mut VariantPool,
+  outRoots: &mut Buf<String>,
+  fuel: U64,
+) decreases (fuel) {
+  if (fuel == 0u64) { return }
+  for (i in 0u64 until nodeIds.len) {
+    val node = st.arena.nodes[nodeIds[i]].share()
+    if (node.kind == NodeKind.AtRule && node.name == "@apply") {
+      val classes = strSplitWs(node.value)
+      for (ci in 0u64 until classes.len) {
+        val parsed = parseCandidates(
+          classes[ci],
+          st.theme.prefix,
+          pool,
+          st.vreg,
+          { k -> mapU64Contains(st.customStaticIdx, k) || isBuiltinStaticUtility(k) },
+          { k -> mapU64Contains(st.customFuncIdx, k) || isBuiltinFunctionalUtility(k) }
+        )
+        for (pi in 0u64 until parsed.len) {
+          val c = parsed[pi].share()
+          if (c.kind == CandKind.Static || c.kind == CandKind.Functional) {
+            outRoots.push(c.root.share())
+          }
+        }
+      }
+    } else if (node.kind == NodeKind.Rule || node.kind == NodeKind.AtRule || node.kind == NodeKind.Context) {
+      collectApplyDepsInAst(st, node.children, pool, outRoots, fuel - 1u64)
+    }
+  }
+}
+
+private fun visitCustomUtilTopo(
+  idx: U64,
+  st: &CompileState,
+  pool: &mut VariantPool,
+  state: &mut Bytes,
+  order: &mut Buf<U64>,
+  fuel: U64,
+): Result<U64, String> decreases (fuel) {
+  if (state[idx] == 2u8) { return Ok(0u64) }
+  if (state[idx] == 1u8 || fuel == 0u64) {
+    val uname = st.customUtils[idx].name.share()
+    return Err("You cannot `@apply` the `${uname}` utility here because it creates a circular dependency.")
+  }
+  state[idx] = 1u8
+  val udef = st.customUtils[idx].share()
+  var depRoots = Buf<String>()
+  collectApplyDepsInAst(st, udef.astNodes, pool, depRoots, 32u64)
+  for (di in 0u64 until depRoots.len) {
+    val depRoot = depRoots[di].share()
+    // Visit all custom utilities matching this root (both static and functional chains)
+    val sHead = mapU64Get(st.customStaticIdx, depRoot)
+    if (sHead != null) {
+      var cur = sHead
+      var g = 64u64
+      while (cur != NO_NODE && cur < st.customUtils.len && g > 0u64) decreases (g) {
+        g = g - 1u64
+        val _r = visitCustomUtilTopo(cur, st, pool, state, order, fuel - 1u64)?
+        cur = st.customUtils[cur].nextIdx
+      }
+    }
+    val fHead = mapU64Get(st.customFuncIdx, depRoot)
+    if (fHead != null) {
+      var cur = fHead
+      var g = 64u64
+      while (cur != NO_NODE && cur < st.customUtils.len && g > 0u64) decreases (g) {
+        g = g - 1u64
+        val _r = visitCustomUtilTopo(cur, st, pool, state, order, fuel - 1u64)?
+        cur = st.customUtils[cur].nextIdx
+      }
+    }
+  }
+  state[idx] = 2u8
+  order.push(idx)
+  Ok(0u64)
+}
+
+// Expand `@variant`, CSS functions, and `@apply` inside all custom `@utility` definitions in topological order
+private fun prepareCustomUtilities(
+  st: &mut CompileState,
+  pool: &mut VariantPool,
+  propOrder: &StrIndex,
+): Result<U64, String> {
+  val n = st.customUtils.len
+  if (n == 0u64) { return Ok(0u64) }
+  val th = st.theme.share()
+  for (i in 0u64 until n) {
+    val udef = st.customUtils[i].share()
+    val afterVar = expandAtVariantsTree(st, udef.astNodes, pool, 16u64)?
+    val _fn = expandFunctionsOnTreeChecked(st.arena, afterVar, th, 32u64)?
+    st.customUtils[i] = udef.copy(astNodes = afterVar)
+  }
+  // Topological sort for `@apply` inside `@utility`
+  var visitState = Bytes.zeros(n)
+  var topoOrder = Buf<U64>()
+  for (i in 0u64 until n) {
+    val _r = visitCustomUtilTopo(i, st, pool, visitState, topoOrder, n + 2u64)?
+  }
+  for (ti in 0u64 until topoOrder.len) {
+    val idx = topoOrder[ti]
+    val udef = st.customUtils[idx].share()
+    if (astContainsAtRule(st.arena, udef.astNodes, "@apply", 32u64)) {
+      val expanded = expandApplyTree(st, udef.astNodes, pool, propOrder, false, 16u64)?
+      st.customUtils[idx] = udef.copy(astNodes = expanded)
+    }
+  }
+  Ok(0u64)
+}
+
+// ---- Step 6: AST Optimization, Variable/Keyframe Pruning & Polyfills (`ast.ts:optimizeAst`) ----
 
 data OptContext(
   val atRootNodes: Buf<U64>,
@@ -839,11 +2046,25 @@ private fun newOptContext(polyfills: U32): OptContext = OptContext(
 )
 
 private fun recordAnimationNames(valStr: &String, usedAnims: &mut StrIndex) {
-  val commaParts = segment(valStr, 44u8)
-  for (i in 0u64 until commaParts.len) {
-    val toks = strSplitWs(commaParts[i])
-    for (ti in 0u64 until toks.len) {
-      mapU64Set(usedAnims, toks[ti].share(), 1u64)
+  // Match upstream `value.split(/[\s,]+/)` plus strip trailing `)` from `var(--animate-x, foo)`
+  val b = valStr.utf8
+  val n = b.len
+  var i = 0u64
+  while (i < n) decreases (n - i) {
+    while (i < n && (isAsciiWs(b[i]) || b[i] == 44u8)) decreases (n - i) { i = i + 1u64 }
+    val start = i
+    while (i < n && !isAsciiWs(b[i]) && b[i] != 44u8) decreases (n - i) { i = i + 1u64 }
+    if (i > start) {
+      val tok = strSlice(valStr, start, i)
+      mapU64Set(usedAnims, tok.share(), 1u64)
+      if (strEndsWith(tok, ")")) {
+        var end = tok.len
+        val tb = tok.utf8
+        while (end > 0u64 && tb[end - 1u64] == 41u8) decreases (end) { end = end - 1u64 }
+        if (end > 0u64) {
+          mapU64Set(usedAnims, strSlice(tok, 0u64, end), 1u64)
+        }
+      }
     }
   }
 }
@@ -860,7 +2081,6 @@ private fun optimizePass1(
   var out = Buf<U64>()
   if (fuel == 0u64) { return out }
   val inTheme = (ctxFlags & CTX_THEME) != 0u32
-  val inKeyframes = (ctxFlags & CTX_KEYFRAMES) != 0u32
 
   for (i in 0u64 until nodeIds.len) {
     val id = nodeIds[i]
@@ -904,7 +2124,9 @@ private fun optimizePass1(
         }
       }
       NodeKind.Rule -> {
-        val rawKids = optimizePass1(arena, theme, opt, node.children, ctxFlags, depth + 1u64, fuel - 1u64)
+        val ruleFlags = node.flags
+        val nextCtx = ctxFlags | (ruleFlags & CTX_THEME)
+        val rawKids = optimizePass1(arena, theme, opt, node.children, nextCtx, depth + 1u64, fuel - 1u64)
         // Deduplicate identical declarations (`prop:val:important`) keeping the LAST one
         var lastIdx = strIndexNew()
         for (ki in 0u64 until rawKids.len) {
@@ -997,27 +2219,21 @@ private fun propagateUsedThemeVars(theme: &mut Theme, opt: &OptContext) {
   }
 }
 
-// Prune unused `:root, :host` theme declarations and drop empty parent rules/layers
+// Prune unused `:root, :host` theme declarations (tagged with CTX_THEME) and drop now-empty parent `@layer` wrappers
 private fun pruneThemeDecls(
   arena: &mut AstArena,
   theme: &Theme,
   opt: &mut OptContext,
   nodeIds: &Buf<U64>,
-  inThemeLayer: Bool,
   fuel: U64,
-): Buf<U64> decreases (fuel) {
+): (Buf<U64>, Bool) decreases (fuel) {
   var out = Buf<U64>()
-  if (fuel == 0u64) { return out }
+  var removedThemeRule = false
+  if (fuel == 0u64) { return (out, false) }
   for (i in 0u64 until nodeIds.len) {
     val id = nodeIds[i]
     val node = arena.nodes[id].share()
-    if (node.kind == NodeKind.AtRule && node.name == "@layer" && node.value == "theme" && node.children.len > 0u64) {
-      val kids = pruneThemeDecls(arena, theme, opt, node.children, true, fuel - 1u64)
-      if (kids.len > 0u64) {
-        arena.setChildren(id, kids)
-        out.push(id)
-      }
-    } else if (inThemeLayer && node.kind == NodeKind.Rule && node.name == ":root, :host") {
+    if (node.kind == NodeKind.Rule && (node.flags & CTX_THEME) != 0u32) {
       var kept = Buf<U64>()
       val animPfx = theme.prefixKey("--animate-")
       for (ci in 0u64 until node.children.len) {
@@ -1038,62 +2254,204 @@ private fun pruneThemeDecls(
       if (kept.len > 0u64) {
         arena.setChildren(id, kept)
         out.push(id)
+      } else {
+        removedThemeRule = true
       }
     } else if (node.kind == NodeKind.Rule || node.kind == NodeKind.AtRule) {
-      val kids = pruneThemeDecls(arena, theme, opt, node.children, inThemeLayer, fuel - 1u64)
-      val keepEmpty = node.kind == NodeKind.AtRule &&
-                      (node.name == "@layer" || node.name == "@charset" ||
-                       node.name == "@custom-media" || node.name == "@namespace" || node.name == "@import")
-      if (kids.len > 0u64 || keepEmpty) {
-        arena.setChildren(id, kids)
-        out.push(id)
+      val hadChildren = node.children.len > 0u64
+      val (kids, childRemovedTheme) = pruneThemeDecls(arena, theme, opt, node.children, fuel - 1u64)
+      if (kids.len == 0u64 && hadChildren && childRemovedTheme && node.kind == NodeKind.AtRule && node.name == "@layer") {
+        // Drop enclosing `@layer theme` that became empty solely due to pruning theme vars
+        removedThemeRule = true
+      } else {
+        val keepEmpty = node.kind == NodeKind.AtRule &&
+                        (node.name == "@layer" || node.name == "@charset" ||
+                         node.name == "@custom-media" || node.name == "@namespace" || node.name == "@import")
+        if (kids.len > 0u64 || keepEmpty) {
+          arena.setChildren(id, kids)
+          out.push(id)
+        }
       }
     } else {
       out.push(id)
     }
   }
-  out
+  (out, removedThemeRule)
 }
 
-// Color-mix polyfill (`polyfills & POLYFILL_COLOR_MIX`):
-// For declarations containing `color-mix(in oklab, <color> <pct>, transparent)`, emit a safe
-// fallback declaration before `@supports (color: color-mix(in lab, red, red)) { <original> }`.
-private fun extractColorMixFallback(valStr: &String, theme: &Theme): String? {
-  val idx = strFind(valStr, "color-mix(", 0u64) ?: return null
-  // Find matching ')'
-  val b = valStr.utf8
-  var depth = 0u64
-  var endIdx = b.len
-  var j = idx + 10u64
-  while (j < b.len) decreases (b.len - j) {
-    if (b[j] == 40u8) { depth = depth + 1u64 }
-    else if (b[j] == 41u8) {
-      if (depth == 0u64) { endIdx = j; break }
-      depth = depth - 1u64
+// Color-mix polyfill (`ast.ts` lines 518-614):
+// Walks Value AST, handling multiple color-mix() calls per declaration.
+// Triggers ONLY when color-mix() contains `var(...)` or `currentcolor`.
+// - If unresolvable var or currentcolor -> replace color-mix() with first color value after first comma.
+// - Else -> inline theme color values and switch oklab/oklch/lab/lch to srgb.
+
+private fun polyfillColorMixInner(
+  va: &mut ValArena,
+  id: U64,
+  theme: &Theme,
+  requiresPolyfill: &mut Bool,
+  unresolvable: &mut Bool,
+  hasCurrentColor: &mut Bool,
+  fuel: U64,
+): U64 decreases (fuel) {
+  if (fuel == 0u64) { return id }
+  val node = va.nodes[id].share()
+  if (node.kind == ValKind.Word) {
+    if (strToLowerAscii(node.value) == "currentcolor") {
+      hasCurrentColor = true
+      requiresPolyfill = true
     }
-    j = j + 1u64
+    return id
   }
-  if (endIdx >= b.len) { return null }
-  val inner = strSlice(valStr, idx + 10u64, endIdx)
-  val parts = segment(inner, 44u8)
-  if (parts.len < 2u64) { return null }
-  val space = strTrim(parts[0])
-  val colorArg = strTrim(parts[1])
-  val restArgs = if (parts.len >= 3u64) { strTrim(parts[2]) } else { "transparent" }
-  val toks = segment(colorArg, 32u8)
-  val baseColor = if (toks.len > 0u64) { strTrim(toks[0]) } else { colorArg.share() }
-  val pctPart = if (toks.len > 1u64) { strTrim(toks[1]) } else { "" }
-  val before = strSlice(valStr, 0u64, idx)
-  val after = strSlice(valStr, endIdx + 1u64, valStr.len)
-  if (space == "in oklab" && strStartsWith(baseColor, "var(") && strEndsWith(baseColor, ")")) {
-    val varInner = strTrim(strSlice(baseColor, 4u64, baseColor.len - 1u64))
-    val rawVal = theme.getRawValue(varInner)
-    if (rawVal != null && pctPart.len > 0u64) {
+  if (node.kind == ValKind.Func && node.value == "var") {
+    if (node.children.len == 0u64) { return id }
+    val firstChild = va.nodes[node.children[0]].share()
+    if (firstChild.kind != ValKind.Word) { return id }
+    var curVarName = firstChild.value.share()
+    var seen = strIndexNew()
+    var inlined = ""
+    var resolvedOk = false
+    var guard = 16u64
+    while (guard > 0u64) decreases (guard) {
+      guard = guard - 1u64
+      if (mapU64Contains(seen, curVarName)) {
+        unresolvable = true
+        requiresPolyfill = true
+        return id
+      }
+      mapU64Set(seen, curVarName.share(), 1u64)
+      requiresPolyfill = true
+      val rawVal = theme.resolveValueOne(null, curVarName.share())
+      if (rawVal == null) {
+        unresolvable = true
+        return id
+      }
       val rv = rawVal
-      return "${before}color-mix(in srgb, ${rv} ${pctPart}, ${restArgs})${after}"
+      if (strToLowerAscii(rv) == "currentcolor") {
+        hasCurrentColor = true
+        return id
+      }
+      if (strStartsWith(rv, "var(")) {
+        var subVa = valArena()
+        val subRoot = parseCssValue(subVa, rv)
+        if (subRoot.len > 0u64) {
+          val sn = subVa.nodes[subRoot[0]].share()
+          if (sn.kind == ValKind.Func && sn.value == "var" && sn.children.len > 0u64) {
+            val sc0 = subVa.nodes[sn.children[0]].share()
+            if (sc0.kind == ValKind.Word) {
+              curVarName = sc0.value.share()
+            } else {
+              inlined = rv
+              resolvedOk = true
+              break
+            }
+          } else {
+            inlined = rv
+            resolvedOk = true
+            break
+          }
+        } else {
+          inlined = rv
+          resolvedOk = true
+          break
+        }
+      } else {
+        inlined = rv
+        resolvedOk = true
+        break
+      }
     }
+    if (resolvedOk) {
+      return va.addNode(ValKind.Word, inlined)
+    }
+    return id
   }
-  "${before}${baseColor}${after}"
+  if (node.kind == ValKind.Func) {
+    var newKids = Buf<U64>()
+    for (ci in 0u64 until node.children.len) {
+      val nk = polyfillColorMixInner(va, node.children[ci], theme, requiresPolyfill, unresolvable, hasCurrentColor, fuel - 1u64)
+      newKids.push(nk)
+    }
+    va.nodes[id] = ValNode(ValKind.Func, node.value.share(), newKids)
+  }
+  id
+}
+
+private fun polyfillColorMixWalk(
+  va: &mut ValArena,
+  id: U64,
+  theme: &Theme,
+  anyPolyfill: &mut Bool,
+  fuel: U64,
+): U64 decreases (fuel) {
+  if (fuel == 0u64) { return id }
+  val node = va.nodes[id].share()
+  if (node.kind != ValKind.Func) { return id }
+
+  if (node.value == "color-mix") {
+    // Match upstream `ast.ts:527-602` exactly:
+    // - `anyPolyfill` is declaration-wide (shared across outer and inner `color-mix()` calls)
+    // - When `unres || hasCur`, replace with `firstColorValue` and re-walk it (matches `WalkAction.Replace`)
+    // - Otherwise if `anyPolyfill`, change colorspace to `srgb` and continue walking children
+    val origKids = node.children.share()
+    var unres = false
+    var hasCur = false
+    var newKids = Buf<U64>()
+    for (ci in 0u64 until origKids.len) {
+      val nk = polyfillColorMixInner(va, origKids[ci], theme, anyPolyfill, unres, hasCur, fuel - 1u64)
+      newKids.push(nk)
+    }
+    if (unres || hasCur) {
+      // Find first separator containing `,` and replace with the node immediately after it, then re-walk it!
+      for (ki in 0u64 until newKids.len) {
+        val kn = va.nodes[newKids[ki]].share()
+        if (kn.kind == ValKind.Sep && strContainsByte(kn.value, 44u8)) {
+          if (ki + 1u64 < newKids.len) {
+            return polyfillColorMixWalk(va, newKids[ki + 1u64], theme, anyPolyfill, fuel - 1u64)
+          }
+          break
+        }
+      }
+      va.nodes[id] = ValNode(ValKind.Func, node.value.share(), newKids)
+      return id
+    }
+    if (anyPolyfill) {
+      // Change colorspace word (index 2: `in`, ` `, `oklab`) to `srgb`
+      if (newKids.len > 2u64) {
+        val csNode = va.nodes[newKids[2]].share()
+        if (csNode.kind == ValKind.Word &&
+            (csNode.value == "oklab" || csNode.value == "oklch" || csNode.value == "lab" || csNode.value == "lch")) {
+          val srgbId = va.addNode(ValKind.Word, "srgb")
+          newKids[2] = srgbId
+        }
+      }
+    }
+    // Walk children (handles nested `color-mix(...)` calls)
+    var walkedKids = Buf<U64>()
+    for (ci in 0u64 until newKids.len) {
+      walkedKids.push(polyfillColorMixWalk(va, newKids[ci], theme, anyPolyfill, fuel - 1u64))
+    }
+    va.nodes[id] = ValNode(ValKind.Func, node.value.share(), walkedKids)
+    return id
+  }
+
+  var newKids = Buf<U64>()
+  for (ci in 0u64 until node.children.len) {
+    newKids.push(polyfillColorMixWalk(va, node.children[ci], theme, anyPolyfill, fuel - 1u64))
+  }
+  va.nodes[id] = ValNode(ValKind.Func, node.value.share(), newKids)
+  id
+}
+
+private fun buildColorMixFallback(valStr: &String, theme: &Theme): String? {
+  var va = valArena()
+  var root = parseCssValue(va, valStr)
+  var anyPolyfill = false
+  for (i in 0u64 until root.len) {
+    root[i] = polyfillColorMixWalk(va, root[i], theme, anyPolyfill, 32u64)
+  }
+  if (!anyPolyfill) { return null }
+  valListToCss(va, root)
 }
 
 private fun applyColorMixPolyfill(
@@ -1109,7 +2467,7 @@ private fun applyColorMixPolyfill(
     val id = nodeIds[i]
     val node = arena.nodes[id].share()
     if (!inKeyframes && node.kind == NodeKind.Declaration && strContains(node.value, "color-mix(")) {
-      val fb = extractColorMixFallback(node.value, theme)
+      val fb = buildColorMixFallback(node.value, theme)
       if (fb != null) {
         val fbDecl = arena.addDecl(node.name.share(), fb, node.important)
         out.push(fbDecl)
@@ -1151,26 +2509,14 @@ fun compileTailwindCss(
   // 2. Resolve @import & @reference
   val importedRoot = resolveImportsPass(st.arena, parsedRoot, extraFiles, 32u64)?
 
-  // 3. Process @theme, @source, @utility, @custom-variant, @tailwind utilities
-  var root = processDirectivesPass(st, importedRoot, false, 0u32, 32u64)
+  // 3. Process @theme, @source, @utility, @custom-variant, @tailwind utilities, @media modifiers
+  var root = processDirectivesPass(st, importedRoot, false, 0u32, 0u64, 32u64)?
 
-  // 4. Build VariantRegistry from final theme breakpoints + register @custom-variants
-  var builtVreg = createDefaultVariants(st.theme)
-  for (i in 0u64 until st.pendingVariants.len) {
-    val pv = st.pendingVariants[i].share()
-    if (pv.isAst) {
-      builtVreg.registerCustomAst(pv.name.share(), pv.astNodes.share(), st.arena)
-    } else {
-      builtVreg.registerCustomSelectors(pv.name.share(), pv.selectors.share())
-    }
-  }
-  st = CompileState(
-    st.arena.share(), st.theme.share(), builtVreg,
-    st.customUtils.share(), st.customStaticIdx.share(), st.customFuncIdx.share(),
-    st.pendingVariants.share(), st.inlineCandidates.share(), st.invalidCandidates.share(), st.meta.share()
-  )
+  // 4. Build VariantRegistry from final theme breakpoints + register @custom-variants in topological order
+  var pool = variantPool()
+  val _cvReg = registerAllCustomVariants(st, pool)?
 
-  // 5. Populate `:root, :host` theme slot & theme `@keyframes`
+  // 5. Populate `:root, :host` theme slot (tagged CTX_THEME) & push theme `@keyframes` to top-level
   if (st.meta[META_THEME_SLOT] != NO_NODE) {
     var rootDecls = Buf<U64>()
     for (i in 0u64 until st.theme.entries.len) {
@@ -1182,27 +2528,34 @@ fun compileTailwindCss(
     }
     var themeSlotKids = Buf<U64>()
     if (rootDecls.len > 0u64) {
-      themeSlotKids.push(st.arena.addRule(":root, :host", rootDecls))
+      val rootRuleId = st.arena.nodes.len
+      st.arena.nodes.push(AstNode(NodeKind.Rule, ":root, :host", "", false, CTX_THEME, rootDecls))
+      themeSlotKids.push(rootRuleId)
     }
+    st.arena.setChildren(st.meta[META_THEME_SLOT], themeSlotKids)
+
+    // Push theme `@keyframes` to top-level wrapped in CTX_THEME + AtRoot so `@reference` does not suppress them
     if (st.theme.keyframes.len > 0u64) {
       var kfHoist = Buf<U64>()
       for (ki in 0u64 until st.theme.keyframes.len) {
         kfHoist.push(st.theme.keyframes[ki])
       }
-      themeSlotKids.push(st.arena.addAtRoot(kfHoist))
+      var kfRoot = Buf<U64>()
+      kfRoot.push(st.arena.addAtRoot(kfHoist))
+      root.push(st.arena.addContext(CTX_THEME, kfRoot))
     }
-    st.arena.setChildren(st.meta[META_THEME_SLOT], themeSlotKids)
   }
 
-  // 6. Expand CSS functions (`--theme()`, `--alpha()`, `--spacing()`, `theme()`), `@variant`, and `@apply` on base CSS
-  var pool = variantPool()
+  // 6. Expand `@variant`, CSS functions (`--theme()`, `--alpha()`, `--spacing()`, `theme()`), and `@apply`
+  val propOrder = buildPropertyOrderMap()
+  val _prepUtils = prepareCustomUtilities(st, pool, propOrder)?
+  root = expandAtVariantsTree(st, root, pool, 16u64)?
   val thForExpand = st.theme.share()
-  expandFunctionsOnTree(st.arena, root, thForExpand, 32u64)
-  root = expandVariantsAndApply(st, root, pool, 16u64)
+  val _fnRes = expandFunctionsOnTreeChecked(st.arena, root, thForExpand, 32u64)?
+  root = expandApplyTree(st, root, pool, propOrder, false, 16u64)?
 
   // 7. Compile, rank, and sort all candidates
   if (st.meta[META_UTILITIES_SLOT] != NO_NODE) {
-    val propOrder = buildPropertyOrderMap()
     var seenCand = strIndexNew()
     var allCandidates = Buf<String>()
 
@@ -1226,12 +2579,13 @@ fun compileTailwindCss(
     var compiled = Buf<CompiledItem>()
     for (i in 0u64 until allCandidates.len) {
       val raw = allCandidates[i].share()
-      val res = compileRawCandidate(st, raw, pool, true, 16u64)
-      if (res != null) {
+      val resList = compileRawCandidate(st, raw, pool, true, 16u64)
+      for (ri in 0u64 until resList.len) {
+        val res = resList[ri].share()
         val ruleId = res.ruleId
         val vids = res.variants.share()
         val (propIdxs, dCount) = computePropMetrics(st.arena, ruleId, propOrder)
-        compiled.push(CompiledItem(raw, ruleId, vids, Buf<U64>(), propIdxs, dCount))
+        compiled.push(CompiledItem(raw.share(), ruleId, vids, Buf<U64>(), propIdxs, dCount))
       }
     }
 
@@ -1253,7 +2607,8 @@ fun compileTailwindCss(
 
   // Propagate transitive theme variable dependencies & prune unused theme vars
   propagateUsedThemeVars(optTheme, opt)
-  optRoot = pruneThemeDecls(optArena, optTheme, opt, optRoot, false, 32u64)
+  val (prunedRoot, _) = pruneThemeDecls(optArena, optTheme, opt, optRoot, 32u64)
+  optRoot = prunedRoot
 
   // Append hoisted @at-root nodes, pruning unused theme @keyframes
   for (hi in 0u64 until opt.atRootNodes.len) {

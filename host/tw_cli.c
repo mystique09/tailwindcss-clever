@@ -350,7 +350,15 @@ static bool is_virtual_tailwind_import(const char *spec) {
          strncmp(spec, "https://", 8) == 0;
 }
 
-/* Recursively read a CSS file, inlining local relative `@import` files and scanning local `@source` paths. */
+static void trim_slice(const uint8_t *buf, size_t start, size_t end, size_t *out_s, size_t *out_e) {
+  while (start < end && isspace(buf[start])) start++;
+  while (end > start && isspace(buf[end - 1])) end--;
+  *out_s = start;
+  *out_e = end;
+}
+
+/* Recursively read a CSS file, inlining local relative `@import`/`@reference` files
+ * (preserving `layer(...)`, `supports(...)`, and media query wrappers) and scanning local `@source` paths. */
 static bool load_css_with_imports(
     const char *file_path,
     ByteVec *out_css,
@@ -398,14 +406,16 @@ static bool load_css_with_imports(
       bv_append(out_css, buf + start, i - start);
       continue;
     }
-    /* Check `@import` or `@source` */
+    /* Check `@import`, `@reference`, or `@source` */
     if (buf[i] == '@') {
       bool is_import = (i + 7 < n && memcmp(buf + i, "@import", 7) == 0 && isspace(buf[i + 7]));
       bool is_source = (i + 7 < n && memcmp(buf + i, "@source", 7) == 0 && isspace(buf[i + 7]));
-      if (is_import || is_source) {
+      bool is_reference = (i + 10 < n && memcmp(buf + i, "@reference", 10) == 0 && isspace(buf[i + 10]));
+      if (is_import || is_source || is_reference) {
+        size_t kw_len = is_reference ? 10 : 7;
         /* Scan to terminating `;` (respecting quotes/parens) */
         size_t stmt_start = i;
-        size_t j = i + 7;
+        size_t j = i + kw_len;
         int paren = 0;
         while (j < n) {
           if (buf[j] == '"' || buf[j] == '\'') {
@@ -423,11 +433,11 @@ static bool load_css_with_imports(
           else if (buf[j] == '{' && paren == 0) break;
           j++;
         }
-        /* Check first non-ws char after `@import` / `@source` */
-        size_t p = i + 7;
+        /* Check first non-ws char after directive name */
+        size_t p = i + kw_len;
         while (p < j && isspace(buf[p])) p++;
 
-        if (is_import && p < j && (buf[p] == '"' || buf[p] == '\'')) {
+        if ((is_import || is_reference) && p < j && (buf[p] == '"' || buf[p] == '\'')) {
           uint8_t q = buf[p++];
           size_t sp_start = p;
           while (p < j && buf[p] != q) p++;
@@ -436,13 +446,15 @@ static bool load_css_with_imports(
           if (sp_len >= sizeof(spec)) sp_len = sizeof(spec) - 1;
           memcpy(spec, buf + sp_start, sp_len);
           spec[sp_len] = '\0';
+          if (p < j && buf[p] == q) p++; /* advance past closing quote */
 
-          /* Check if `source(none)` is specified on `@import "tailwindcss"` */
+          /* Keep virtual tailwind imports/references for CleverLang's virtual resolver */
           if (is_virtual_tailwind_import(spec)) {
-            /* Scan remainder for `source(none)` */
-            for (size_t k = p; k + 12 <= j; k++) {
-              if (memcmp(buf + k, "source(none)", 12) == 0) {
-                *has_source_none = true;
+            if (is_import) {
+              for (size_t k = p; k + 12 <= j; k++) {
+                if (memcmp(buf + k, "source(none)", 12) == 0) {
+                  *has_source_none = true;
+                }
               }
             }
             bv_append(out_css, buf + stmt_start, j - stmt_start);
@@ -456,8 +468,109 @@ static bool load_css_with_imports(
           FILE *probe = fopen(resolved, "rb");
           if (probe) {
             fclose(probe);
+
+            /* Parse optional trailing `layer(...)`, `supports(...)`, and media query modifiers */
+            size_t tail_end = (j > p && buf[j - 1] == ';') ? (j - 1) : j;
+            size_t t = p;
+            bool has_layer = false, has_supports = false, has_media = false, invalid_order = false;
+            char layer_name[256] = {0};
+            char supports_cond[1024] = {0};
+            char media_params[1024] = {0};
+
+            if (!is_reference) {
+              while (t < tail_end) {
+                while (t < tail_end && isspace(buf[t])) t++;
+                if (t >= tail_end) break;
+                if (t + 5 <= tail_end && memcmp(buf + t, "layer", 5) == 0 &&
+                    (t + 5 == tail_end || isspace(buf[t + 5]) || buf[t + 5] == '(')) {
+                  if (has_supports || has_layer) { invalid_order = true; break; }
+                  has_layer = true;
+                  t += 5;
+                  if (t < tail_end && buf[t] == '(') {
+                    size_t ls = ++t;
+                    int pd = 1;
+                    while (t < tail_end && pd > 0) {
+                      if (buf[t] == '(') pd++;
+                      else if (buf[t] == ')') pd--;
+                      if (pd > 0) t++;
+                    }
+                    size_t ts, te;
+                    trim_slice(buf, ls, t, &ts, &te);
+                    size_t l = te - ts;
+                    if (l >= sizeof(layer_name)) l = sizeof(layer_name) - 1;
+                    memcpy(layer_name, buf + ts, l);
+                    layer_name[l] = '\0';
+                    if (t < tail_end && buf[t] == ')') t++;
+                  }
+                } else if (t + 9 <= tail_end && memcmp(buf + t, "supports(", 9) == 0) {
+                  if (has_supports) { invalid_order = true; break; }
+                  has_supports = true;
+                  t += 9;
+                  size_t ss = t;
+                  int pd = 1;
+                  while (t < tail_end && pd > 0) {
+                    if (buf[t] == '(') pd++;
+                    else if (buf[t] == ')') pd--;
+                    if (pd > 0) t++;
+                  }
+                  size_t ts, te;
+                  trim_slice(buf, ss, t, &ts, &te);
+                  size_t l = te - ts;
+                  if (l >= sizeof(supports_cond)) l = sizeof(supports_cond) - 1;
+                  memcpy(supports_cond, buf + ts, l);
+                  supports_cond[l] = '\0';
+                  if (t < tail_end && buf[t] == ')') t++;
+                } else {
+                  size_t ts, te;
+                  trim_slice(buf, t, tail_end, &ts, &te);
+                  if (te > ts) {
+                    has_media = true;
+                    size_t l = te - ts;
+                    if (l >= sizeof(media_params)) l = sizeof(media_params) - 1;
+                    memcpy(media_params, buf + ts, l);
+                    media_params[l] = '\0';
+                  }
+                  break;
+                }
+              }
+            }
+
+            if (invalid_order) {
+              /* Pass through so CleverLang emits the canonical syntax error */
+              bv_append(out_css, buf + stmt_start, j - stmt_start);
+              i = j;
+              continue;
+            }
+
             bv_append_byte(out_css, '\n');
+            if (has_supports && supports_cond[0]) {
+              bv_append_cstr(out_css, "@supports ");
+              if (supports_cond[0] != '(') bv_append_byte(out_css, '(');
+              bv_append_cstr(out_css, supports_cond);
+              if (supports_cond[0] != '(') bv_append_byte(out_css, ')');
+              bv_append_cstr(out_css, " {\n");
+            }
+            if (is_reference) {
+              bv_append_cstr(out_css, "@media reference {\n");
+            } else if (has_media && media_params[0]) {
+              bv_append_cstr(out_css, "@media ");
+              bv_append_cstr(out_css, media_params);
+              bv_append_cstr(out_css, " {\n");
+            }
+            if (has_layer) {
+              bv_append_cstr(out_css, "@layer");
+              if (layer_name[0]) {
+                bv_append_byte(out_css, ' ');
+                bv_append_cstr(out_css, layer_name);
+              }
+              bv_append_cstr(out_css, " {\n");
+            }
+
             load_css_with_imports(resolved, out_css, out_content, seen_imports, seen_files, has_source_none, depth + 1);
+
+            if (has_layer) bv_append_cstr(out_css, "\n}\n");
+            if (is_reference || (has_media && media_params[0])) bv_append_cstr(out_css, "\n}\n");
+            if (has_supports && supports_cond[0]) bv_append_cstr(out_css, "\n}\n");
             bv_append_byte(out_css, '\n');
             i = j;
             continue;
