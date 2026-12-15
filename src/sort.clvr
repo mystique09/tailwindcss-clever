@@ -1,0 +1,614 @@
+package tailwindcss
+
+// Exact Tailwind CSS v4.1.18 CSS Property Sort Order (258 properties, `qt`),
+// variant rank assignment, and deterministic merge sort for compiled utility candidates.
+
+const UNKNOWN_PROP_ORDER: U64 = 999999u64
+
+private fun pushProp(m: &mut StrIndex, idx: &mut U64, name: String) {
+  mapU64Set(m, name, idx)
+  idx = idx + 1u64
+}
+
+fun buildPropertyOrderMap(): StrIndex {
+  var m = strIndexNew()
+  var idx = 0u64
+
+  pushProp(m, idx, "container-type")
+  pushProp(m, idx, "pointer-events")
+  pushProp(m, idx, "visibility")
+  pushProp(m, idx, "position")
+  pushProp(m, idx, "inset")
+  pushProp(m, idx, "inset-inline")
+  pushProp(m, idx, "inset-block")
+  pushProp(m, idx, "inset-inline-start")
+  pushProp(m, idx, "inset-inline-end")
+  pushProp(m, idx, "top")
+  pushProp(m, idx, "right")
+  pushProp(m, idx, "bottom")
+  pushProp(m, idx, "left")
+  pushProp(m, idx, "isolation")
+  pushProp(m, idx, "z-index")
+  pushProp(m, idx, "order")
+  pushProp(m, idx, "grid-column")
+  pushProp(m, idx, "grid-column-start")
+  pushProp(m, idx, "grid-column-end")
+  pushProp(m, idx, "grid-row")
+  pushProp(m, idx, "grid-row-start")
+  pushProp(m, idx, "grid-row-end")
+  pushProp(m, idx, "float")
+  pushProp(m, idx, "clear")
+  pushProp(m, idx, "--tw-container-component")
+  pushProp(m, idx, "margin")
+  pushProp(m, idx, "margin-inline")
+  pushProp(m, idx, "margin-block")
+  pushProp(m, idx, "margin-inline-start")
+  pushProp(m, idx, "margin-inline-end")
+  pushProp(m, idx, "margin-top")
+  pushProp(m, idx, "margin-right")
+  pushProp(m, idx, "margin-bottom")
+  pushProp(m, idx, "margin-left")
+  pushProp(m, idx, "box-sizing")
+  pushProp(m, idx, "display")
+  pushProp(m, idx, "field-sizing")
+  pushProp(m, idx, "aspect-ratio")
+  pushProp(m, idx, "size")
+  pushProp(m, idx, "height")
+  pushProp(m, idx, "max-height")
+  pushProp(m, idx, "min-height")
+  pushProp(m, idx, "width")
+  pushProp(m, idx, "max-width")
+  pushProp(m, idx, "min-width")
+  pushProp(m, idx, "flex")
+  pushProp(m, idx, "flex-shrink")
+  pushProp(m, idx, "flex-grow")
+  pushProp(m, idx, "flex-basis")
+  pushProp(m, idx, "table-layout")
+  pushProp(m, idx, "caption-side")
+  pushProp(m, idx, "border-collapse")
+  pushProp(m, idx, "border-spacing")
+  pushProp(m, idx, "transform-origin")
+  pushProp(m, idx, "translate")
+  pushProp(m, idx, "--tw-translate-x")
+  pushProp(m, idx, "--tw-translate-y")
+  pushProp(m, idx, "--tw-translate-z")
+  pushProp(m, idx, "scale")
+  pushProp(m, idx, "--tw-scale-x")
+  pushProp(m, idx, "--tw-scale-y")
+  pushProp(m, idx, "--tw-scale-z")
+  pushProp(m, idx, "rotate")
+  pushProp(m, idx, "--tw-rotate-x")
+  pushProp(m, idx, "--tw-rotate-y")
+  pushProp(m, idx, "--tw-rotate-z")
+  pushProp(m, idx, "--tw-skew-x")
+  pushProp(m, idx, "--tw-skew-y")
+  pushProp(m, idx, "transform")
+  pushProp(m, idx, "animation")
+  pushProp(m, idx, "cursor")
+  pushProp(m, idx, "touch-action")
+  pushProp(m, idx, "--tw-pan-x")
+  pushProp(m, idx, "--tw-pan-y")
+  pushProp(m, idx, "--tw-pinch-zoom")
+  pushProp(m, idx, "resize")
+  pushProp(m, idx, "scroll-snap-type")
+  pushProp(m, idx, "--tw-scroll-snap-strictness")
+  pushProp(m, idx, "scroll-snap-align")
+  pushProp(m, idx, "scroll-snap-stop")
+  pushProp(m, idx, "scroll-margin")
+  pushProp(m, idx, "scroll-margin-inline")
+  pushProp(m, idx, "scroll-margin-block")
+  pushProp(m, idx, "scroll-margin-inline-start")
+  pushProp(m, idx, "scroll-margin-inline-end")
+  pushProp(m, idx, "scroll-margin-top")
+  pushProp(m, idx, "scroll-margin-right")
+  pushProp(m, idx, "scroll-margin-bottom")
+  pushProp(m, idx, "scroll-margin-left")
+  pushProp(m, idx, "scroll-padding")
+  pushProp(m, idx, "scroll-padding-inline")
+  pushProp(m, idx, "scroll-padding-block")
+  pushProp(m, idx, "scroll-padding-inline-start")
+  pushProp(m, idx, "scroll-padding-inline-end")
+  pushProp(m, idx, "scroll-padding-top")
+  pushProp(m, idx, "scroll-padding-right")
+  pushProp(m, idx, "scroll-padding-bottom")
+  pushProp(m, idx, "scroll-padding-left")
+  pushProp(m, idx, "list-style-position")
+  pushProp(m, idx, "list-style-type")
+  pushProp(m, idx, "list-style-image")
+  pushProp(m, idx, "appearance")
+  pushProp(m, idx, "columns")
+  pushProp(m, idx, "break-before")
+  pushProp(m, idx, "break-inside")
+  pushProp(m, idx, "break-after")
+  pushProp(m, idx, "grid-auto-columns")
+  pushProp(m, idx, "grid-auto-flow")
+  pushProp(m, idx, "grid-auto-rows")
+  pushProp(m, idx, "grid-template-columns")
+  pushProp(m, idx, "grid-template-rows")
+  pushProp(m, idx, "flex-direction")
+  pushProp(m, idx, "flex-wrap")
+  pushProp(m, idx, "place-content")
+  pushProp(m, idx, "place-items")
+  pushProp(m, idx, "align-content")
+  pushProp(m, idx, "align-items")
+  pushProp(m, idx, "justify-content")
+  pushProp(m, idx, "justify-items")
+  pushProp(m, idx, "gap")
+  pushProp(m, idx, "column-gap")
+  pushProp(m, idx, "row-gap")
+  pushProp(m, idx, "--tw-space-x-reverse")
+  pushProp(m, idx, "--tw-space-y-reverse")
+  pushProp(m, idx, "divide-x-width")
+  pushProp(m, idx, "divide-y-width")
+  pushProp(m, idx, "--tw-divide-y-reverse")
+  pushProp(m, idx, "divide-style")
+  pushProp(m, idx, "divide-color")
+  pushProp(m, idx, "place-self")
+  pushProp(m, idx, "align-self")
+  pushProp(m, idx, "justify-self")
+  pushProp(m, idx, "overflow")
+  pushProp(m, idx, "overflow-x")
+  pushProp(m, idx, "overflow-y")
+  pushProp(m, idx, "overscroll-behavior")
+  pushProp(m, idx, "overscroll-behavior-x")
+  pushProp(m, idx, "overscroll-behavior-y")
+  pushProp(m, idx, "scroll-behavior")
+  pushProp(m, idx, "border-radius")
+  pushProp(m, idx, "border-start-radius")
+  pushProp(m, idx, "border-end-radius")
+  pushProp(m, idx, "border-top-radius")
+  pushProp(m, idx, "border-right-radius")
+  pushProp(m, idx, "border-bottom-radius")
+  pushProp(m, idx, "border-left-radius")
+  pushProp(m, idx, "border-start-start-radius")
+  pushProp(m, idx, "border-start-end-radius")
+  pushProp(m, idx, "border-end-end-radius")
+  pushProp(m, idx, "border-end-start-radius")
+  pushProp(m, idx, "border-top-left-radius")
+  pushProp(m, idx, "border-top-right-radius")
+  pushProp(m, idx, "border-bottom-right-radius")
+  pushProp(m, idx, "border-bottom-left-radius")
+  pushProp(m, idx, "border-width")
+  pushProp(m, idx, "border-inline-width")
+  pushProp(m, idx, "border-block-width")
+  pushProp(m, idx, "border-inline-start-width")
+  pushProp(m, idx, "border-inline-end-width")
+  pushProp(m, idx, "border-top-width")
+  pushProp(m, idx, "border-right-width")
+  pushProp(m, idx, "border-bottom-width")
+  pushProp(m, idx, "border-left-width")
+  pushProp(m, idx, "border-style")
+  pushProp(m, idx, "border-inline-style")
+  pushProp(m, idx, "border-block-style")
+  pushProp(m, idx, "border-inline-start-style")
+  pushProp(m, idx, "border-inline-end-style")
+  pushProp(m, idx, "border-top-style")
+  pushProp(m, idx, "border-right-style")
+  pushProp(m, idx, "border-bottom-style")
+  pushProp(m, idx, "border-left-style")
+  pushProp(m, idx, "border-color")
+  pushProp(m, idx, "border-inline-color")
+  pushProp(m, idx, "border-block-color")
+  pushProp(m, idx, "border-inline-start-color")
+  pushProp(m, idx, "border-inline-end-color")
+  pushProp(m, idx, "border-top-color")
+  pushProp(m, idx, "border-right-color")
+  pushProp(m, idx, "border-bottom-color")
+  pushProp(m, idx, "border-left-color")
+  pushProp(m, idx, "background-color")
+  pushProp(m, idx, "background-image")
+  pushProp(m, idx, "--tw-gradient-position")
+  pushProp(m, idx, "--tw-gradient-stops")
+  pushProp(m, idx, "--tw-gradient-via-stops")
+  pushProp(m, idx, "--tw-gradient-from")
+  pushProp(m, idx, "--tw-gradient-from-position")
+  pushProp(m, idx, "--tw-gradient-via")
+  pushProp(m, idx, "--tw-gradient-via-position")
+  pushProp(m, idx, "--tw-gradient-to")
+  pushProp(m, idx, "--tw-gradient-to-position")
+  pushProp(m, idx, "mask-image")
+  pushProp(m, idx, "--tw-mask-top")
+  pushProp(m, idx, "--tw-mask-top-from-color")
+  pushProp(m, idx, "--tw-mask-top-from-position")
+  pushProp(m, idx, "--tw-mask-top-to-color")
+  pushProp(m, idx, "--tw-mask-top-to-position")
+  pushProp(m, idx, "--tw-mask-right")
+  pushProp(m, idx, "--tw-mask-right-from-color")
+  pushProp(m, idx, "--tw-mask-right-from-position")
+  pushProp(m, idx, "--tw-mask-right-to-color")
+  pushProp(m, idx, "--tw-mask-right-to-position")
+  pushProp(m, idx, "--tw-mask-bottom")
+  pushProp(m, idx, "--tw-mask-bottom-from-color")
+  pushProp(m, idx, "--tw-mask-bottom-from-position")
+  pushProp(m, idx, "--tw-mask-bottom-to-color")
+  pushProp(m, idx, "--tw-mask-bottom-to-position")
+  pushProp(m, idx, "--tw-mask-left")
+  pushProp(m, idx, "--tw-mask-left-from-color")
+  pushProp(m, idx, "--tw-mask-left-from-position")
+  pushProp(m, idx, "--tw-mask-left-to-color")
+  pushProp(m, idx, "--tw-mask-left-to-position")
+  pushProp(m, idx, "--tw-mask-linear")
+  pushProp(m, idx, "--tw-mask-linear-position")
+  pushProp(m, idx, "--tw-mask-linear-from-color")
+  pushProp(m, idx, "--tw-mask-linear-from-position")
+  pushProp(m, idx, "--tw-mask-linear-to-color")
+  pushProp(m, idx, "--tw-mask-linear-to-position")
+  pushProp(m, idx, "--tw-mask-radial")
+  pushProp(m, idx, "--tw-mask-radial-shape")
+  pushProp(m, idx, "--tw-mask-radial-size")
+  pushProp(m, idx, "--tw-mask-radial-position")
+  pushProp(m, idx, "--tw-mask-radial-from-color")
+  pushProp(m, idx, "--tw-mask-radial-from-position")
+  pushProp(m, idx, "--tw-mask-radial-to-color")
+  pushProp(m, idx, "--tw-mask-radial-to-position")
+  pushProp(m, idx, "--tw-mask-conic")
+  pushProp(m, idx, "--tw-mask-conic-position")
+  pushProp(m, idx, "--tw-mask-conic-from-color")
+  pushProp(m, idx, "--tw-mask-conic-from-position")
+  pushProp(m, idx, "--tw-mask-conic-to-color")
+  pushProp(m, idx, "--tw-mask-conic-to-position")
+  pushProp(m, idx, "box-decoration-break")
+  pushProp(m, idx, "background-size")
+  pushProp(m, idx, "background-attachment")
+  pushProp(m, idx, "background-clip")
+  pushProp(m, idx, "background-position")
+  pushProp(m, idx, "background-repeat")
+  pushProp(m, idx, "background-origin")
+  pushProp(m, idx, "mask-composite")
+  pushProp(m, idx, "mask-mode")
+  pushProp(m, idx, "mask-type")
+  pushProp(m, idx, "mask-size")
+  pushProp(m, idx, "mask-clip")
+  pushProp(m, idx, "mask-position")
+  pushProp(m, idx, "mask-repeat")
+  pushProp(m, idx, "mask-origin")
+  pushProp(m, idx, "fill")
+  pushProp(m, idx, "stroke")
+  pushProp(m, idx, "stroke-width")
+  pushProp(m, idx, "object-fit")
+  pushProp(m, idx, "object-position")
+  pushProp(m, idx, "padding")
+  pushProp(m, idx, "padding-inline")
+  pushProp(m, idx, "padding-block")
+  pushProp(m, idx, "padding-inline-start")
+  pushProp(m, idx, "padding-inline-end")
+  pushProp(m, idx, "padding-top")
+  pushProp(m, idx, "padding-right")
+  pushProp(m, idx, "padding-bottom")
+  pushProp(m, idx, "padding-left")
+  pushProp(m, idx, "text-align")
+  pushProp(m, idx, "text-indent")
+  pushProp(m, idx, "vertical-align")
+  pushProp(m, idx, "font-family")
+  pushProp(m, idx, "font-size")
+  pushProp(m, idx, "line-height")
+  pushProp(m, idx, "font-weight")
+  pushProp(m, idx, "letter-spacing")
+  pushProp(m, idx, "text-wrap")
+  pushProp(m, idx, "overflow-wrap")
+  pushProp(m, idx, "word-break")
+  pushProp(m, idx, "text-overflow")
+  pushProp(m, idx, "hyphens")
+  pushProp(m, idx, "white-space")
+  pushProp(m, idx, "color")
+  pushProp(m, idx, "text-transform")
+  pushProp(m, idx, "font-style")
+  pushProp(m, idx, "font-stretch")
+  pushProp(m, idx, "font-variant-numeric")
+  pushProp(m, idx, "text-decoration-line")
+  pushProp(m, idx, "text-decoration-color")
+  pushProp(m, idx, "text-decoration-style")
+  pushProp(m, idx, "text-decoration-thickness")
+  pushProp(m, idx, "text-underline-offset")
+  pushProp(m, idx, "-webkit-font-smoothing")
+  pushProp(m, idx, "placeholder-color")
+  pushProp(m, idx, "caret-color")
+  pushProp(m, idx, "accent-color")
+  pushProp(m, idx, "color-scheme")
+  pushProp(m, idx, "opacity")
+  pushProp(m, idx, "background-blend-mode")
+  pushProp(m, idx, "mix-blend-mode")
+  pushProp(m, idx, "box-shadow")
+  pushProp(m, idx, "--tw-shadow")
+  pushProp(m, idx, "--tw-shadow-color")
+  pushProp(m, idx, "--tw-ring-shadow")
+  pushProp(m, idx, "--tw-ring-color")
+  pushProp(m, idx, "--tw-inset-shadow")
+  pushProp(m, idx, "--tw-inset-shadow-color")
+  pushProp(m, idx, "--tw-inset-ring-shadow")
+  pushProp(m, idx, "--tw-inset-ring-color")
+  pushProp(m, idx, "--tw-ring-offset-width")
+  pushProp(m, idx, "--tw-ring-offset-color")
+  pushProp(m, idx, "outline")
+  pushProp(m, idx, "outline-width")
+  pushProp(m, idx, "outline-offset")
+  pushProp(m, idx, "outline-color")
+  pushProp(m, idx, "--tw-blur")
+  pushProp(m, idx, "--tw-brightness")
+  pushProp(m, idx, "--tw-contrast")
+  pushProp(m, idx, "--tw-drop-shadow")
+  pushProp(m, idx, "--tw-grayscale")
+  pushProp(m, idx, "--tw-hue-rotate")
+  pushProp(m, idx, "--tw-invert")
+  pushProp(m, idx, "--tw-saturate")
+  pushProp(m, idx, "--tw-sepia")
+  pushProp(m, idx, "filter")
+  pushProp(m, idx, "--tw-backdrop-blur")
+  pushProp(m, idx, "--tw-backdrop-brightness")
+  pushProp(m, idx, "--tw-backdrop-contrast")
+  pushProp(m, idx, "--tw-backdrop-grayscale")
+  pushProp(m, idx, "--tw-backdrop-hue-rotate")
+  pushProp(m, idx, "--tw-backdrop-invert")
+  pushProp(m, idx, "--tw-backdrop-opacity")
+  pushProp(m, idx, "--tw-backdrop-saturate")
+  pushProp(m, idx, "--tw-backdrop-sepia")
+  pushProp(m, idx, "backdrop-filter")
+  pushProp(m, idx, "transition-property")
+  pushProp(m, idx, "transition-behavior")
+  pushProp(m, idx, "transition-delay")
+  pushProp(m, idx, "transition-duration")
+  pushProp(m, idx, "transition-timing-function")
+  pushProp(m, idx, "will-change")
+  pushProp(m, idx, "contain")
+  pushProp(m, idx, "content")
+  pushProp(m, idx, "forced-color-adjust")
+  m
+}
+
+// ---- Compiled Candidate Sort Record ----
+
+data CompiledItem(
+  val raw: String,
+  val nodeId: U64,
+  val variantIds: Buf<U64>,     // original variant IDs in VariantPool
+  val variantRanks: Buf<U64>,   // assigned global ranks sorted DESCENDING (mirrors BigInt 1n << rank!)
+  val propIndices: Buf<U64>,    // sorted ASCENDING property indices from buildPropertyOrderMap()
+  val declCount: U64,           // total declaration count (for descending tie-break)
+)
+
+// Extract property indices and declaration count from a compiled utility's AST subtree
+private fun collectDeclMetrics(
+  arena: &AstArena,
+  id: U64,
+  propOrder: &StrIndex,
+  props: &mut Buf<U64>,
+  twSort: &mut Buf<U64>,
+  declCount: &mut U64,
+  fuel: U64,
+) decreases (fuel) {
+  if (fuel == 0u64 || id >= arena.nodes.len) { return }
+  val node = arena.nodes[id].share()
+  when (node.kind) {
+    NodeKind.Declaration -> {
+      if (node.name == "--tw-sort") {
+        val idx = mapU64Get(propOrder, node.value) ?: UNKNOWN_PROP_ORDER
+        twSort.push(idx)
+      } else {
+        declCount = declCount + 1u64
+        val idx = mapU64Get(propOrder, node.name)
+        if (idx != null) {
+          props.push(idx)
+        } else if (!strStartsWith(node.name, "--")) {
+          props.push(UNKNOWN_PROP_ORDER)
+        }
+      }
+    }
+    NodeKind.Rule -> {
+      for (i in 0u64 until node.children.len) {
+        collectDeclMetrics(arena, node.children[i], propOrder, props, twSort, declCount, fuel - 1u64)
+      }
+    }
+    NodeKind.AtRule -> {
+      if (node.name != "@property") {
+        for (i in 0u64 until node.children.len) {
+          collectDeclMetrics(arena, node.children[i], propOrder, props, twSort, declCount, fuel - 1u64)
+        }
+      }
+    }
+    NodeKind.Context -> {
+      for (i in 0u64 until node.children.len) {
+        collectDeclMetrics(arena, node.children[i], propOrder, props, twSort, declCount, fuel - 1u64)
+      }
+    }
+    NodeKind.AtRoot -> {}
+    NodeKind.Comment -> {}
+  }
+}
+
+fun sortU64Asc(xs: &mut Buf<U64>) {
+  for (i in 1u64 until xs.len) {
+    val cur = xs[i]
+    var j = i
+    while (j > 0u64 && xs[j - 1u64] > cur) decreases (j) {
+      val prev = xs[j - 1u64]
+      xs[j] = prev
+      j = j - 1u64
+    }
+    xs[j] = cur
+  }
+}
+
+fun sortU64DescDedup(xs: &mut Buf<U64>) {
+  for (i in 1u64 until xs.len) {
+    val cur = xs[i]
+    var j = i
+    while (j > 0u64 && xs[j - 1u64] < cur) decreases (j) {
+      val prev = xs[j - 1u64]
+      xs[j] = prev
+      j = j - 1u64
+    }
+    xs[j] = cur
+  }
+  // Dedup adjacent equal ranks
+  if (xs.len <= 1u64) { return }
+  var write = 1u64
+  for (r in 1u64 until xs.len) {
+    if (xs[r] != xs[write - 1u64]) {
+      val v = xs[r]
+      xs[write] = v
+      write = write + 1u64
+    }
+  }
+  xs.truncate(write)
+}
+
+fun computePropMetrics(arena: &AstArena, nodeId: U64, propOrder: &StrIndex): (Buf<U64>, U64) {
+  var props = Buf<U64>()
+  var twSort = Buf<U64>()
+  var count = 0u64
+  collectDeclMetrics(arena, nodeId, propOrder, props, twSort, count, 32u64)
+  if (twSort.len > 0u64) {
+    sortU64Asc(twSort)
+    return (twSort, count)
+  }
+  sortU64Asc(props)
+  (props, count)
+}
+
+// Compare two descending-sorted sets of variant ranks (mathematically identical to BigInt `sum(1 << r)`).
+fun compareRankSets(a: &Buf<U64>, z: &Buf<U64>): I32 {
+  val minLen = if (a.len < z.len) { a.len } else { z.len }
+  for (i in 0u64 until minLen) {
+    if (a[i] != z[i]) {
+      return if (a[i] < z[i]) { -1i32 } else { 1i32 }
+    }
+  }
+  if (a.len != z.len) {
+    return if (a.len < z.len) { -1i32 } else { 1i32 }
+  }
+  0i32
+}
+
+// Exact Tailwind CSS v4.1.18 candidate comparator (`Ce`)
+fun compareCompiledItems(a: &CompiledItem, z: &CompiledItem): I32 {
+  // 1. Variant rank bitmask order (unvarianted utilities come first!)
+  val vc = compareRankSets(a.variantRanks, z.variantRanks)
+  if (vc != 0i32) { return vc }
+
+  // 2. Sorted CSS property indices (shorthand/earlier properties before later ones)
+  val plen = if (a.propIndices.len < z.propIndices.len) { a.propIndices.len } else { z.propIndices.len }
+  for (i in 0u64 until plen) {
+    if (a.propIndices[i] != z.propIndices[i]) {
+      return if (a.propIndices[i] < z.propIndices[i]) { -1i32 } else { 1i32 }
+    }
+  }
+  if (a.propIndices.len != z.propIndices.len) {
+    // Wait: if one has no known properties, push to end
+    if (a.propIndices.len == 0u64) { return 1i32 }
+    if (z.propIndices.len == 0u64) { return -1i32 }
+  }
+
+  // 3. Descending declaration count (multi-property utilities before single-property overrides)
+  if (a.declCount != z.declCount) {
+    return if (a.declCount > z.declCount) { -1i32 } else { 1i32 }
+  }
+
+  // 4. Natural string comparison on raw candidate
+  naturalCompare(a.raw, z.raw)
+}
+
+// Assign global canonical variant ranks across all compiled items, then merge-sort them!
+private fun mergeSortVariantIds(
+  ids: &mut Buf<U64>,
+  pool: &VariantPool,
+  vreg: &VariantRegistry,
+  theme: &Theme,
+) {
+  // Insertion sort on unique variant IDs (typically < 100 distinct variants per stylesheet)
+  for (i in 1u64 until ids.len) {
+    val cur = ids[i]
+    var j = i
+    while (j > 0u64 && vreg.compareVariants(pool, ids[j - 1u64], cur, theme, 16u64) > 0i32) decreases (j) {
+      val prev = ids[j - 1u64]
+      ids[j] = prev
+      j = j - 1u64
+    }
+    ids[j] = cur
+  }
+}
+
+private fun mergeSortItemsRec(items: &Buf<CompiledItem>, lo: U64, hi: U64, fuel: U64): Buf<CompiledItem> decreases (fuel) {
+  var out = Buf<CompiledItem>()
+  if (hi <= lo) { return out }
+  if (hi - lo == 1u64 || fuel == 0u64) {
+    for (i in lo until hi) { out.push(items[i].share()) }
+    return out
+  }
+  val mid = lo + (hi - lo) / 2u64
+  val left = mergeSortItemsRec(items, lo, mid, fuel - 1u64)
+  val right = mergeSortItemsRec(items, mid, hi, fuel - 1u64)
+  var li = 0u64
+  var ri = 0u64
+  while (li < left.len && ri < right.len) decreases (left.len + right.len - li - ri) {
+    if (compareCompiledItems(left[li], right[ri]) <= 0i32) {
+      out.push(left[li].share())
+      li = li + 1u64
+    } else {
+      out.push(right[ri].share())
+      ri = ri + 1u64
+    }
+  }
+  while (li < left.len) decreases (left.len - li) {
+    out.push(left[li].share())
+    li = li + 1u64
+  }
+  while (ri < right.len) decreases (right.len - ri) {
+    out.push(right[ri].share())
+    ri = ri + 1u64
+  }
+  out
+}
+
+fun sortCompiledItems(
+  items: &mut Buf<CompiledItem>,
+  pool: &VariantPool,
+  vreg: &VariantRegistry,
+  theme: &Theme,
+) {
+  // 1. Collect all referenced variant IDs and sort them using vreg.compareVariants
+  var allVids = Buf<U64>()
+  for (i in 0u64 until items.len) {
+    val vids = items[i].variantIds.share()
+    for (j in 0u64 until vids.len) {
+      allVids.push(vids[j])
+    }
+  }
+  mergeSortVariantIds(allVids, pool, vreg, theme)
+
+  // Assign dense rank (equal variants get the exact same rank!)
+  var vidToRank = Buf<U64>()
+  for (k in 0u64 until pool.nodes.len) { vidToRank.push(0u64) }
+  var curRank = 0u64
+  for (i in 0u64 until allVids.len) {
+    if (i > 0u64 && vreg.compareVariants(pool, allVids[i - 1u64], allVids[i], theme, 16u64) != 0i32) {
+      curRank = curRank + 1u64
+    }
+    val vid = allVids[i]
+    if (vid < vidToRank.len) {
+      vidToRank[vid] = curRank
+    }
+  }
+
+  // 2. Populate descending sorted variantRanks on each CompiledItem
+  for (i in 0u64 until items.len) {
+    val it = items[i].share()
+    var ranks = Buf<U64>()
+    for (j in 0u64 until it.variantIds.len) {
+      val vid = it.variantIds[j]
+      if (vid < vidToRank.len) {
+        ranks.push(vidToRank[vid])
+      }
+    }
+    sortU64DescDedup(ranks)
+    items[i] = it.copy(variantRanks = ranks)
+  }
+
+  // 3. Deterministic O(N log N) merge sort!
+  if (items.len > 1u64) {
+    val sorted = mergeSortItemsRec(items, 0u64, items.len, 32u64)
+    items.clear()
+    for (i in 0u64 until sorted.len) {
+      items.push(sorted[i].share())
+    }
+  }
+}

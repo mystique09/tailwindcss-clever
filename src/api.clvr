@@ -1,0 +1,292 @@
+package tailwindcss
+
+// Public library API, C/WASM/JS FFI exports, and comprehensive built-in test suite
+// for tailwindcss-clever (Tailwind CSS v4.1.18 compiler rewritten in CleverLang).
+
+@limits(heap = 256 MiB)
+
+// ---- Exported C/WASM/JS ABI ----
+
+export fun twVersion(): Bytes {
+  b"4.1.18-clever"
+}
+
+export fun twScan(content: &Bytes): Bytes {
+  val text = bytesToStringLossy(content)
+  val cands = extractCandidates(text)
+  var out = strBufCap(1024u64)
+  for (i in 0u64 until cands.len) {
+    out.pushStr(cands[i])
+    out.pushByte(10u8)
+  }
+  out.bytes.share()
+}
+
+export fun twCompile(css: &Bytes, content: &Bytes, flags: U32, outErr: &mut Buf<U8>): Bytes {
+  val cssStr = bytesToStringLossy(css)
+  val contentStr = bytesToStringLossy(content)
+  val res = compileTailwindFromContent(cssStr, contentStr, flags)
+  when (res) {
+    is Ok -> {
+      val s = res.value.share()
+      val b = s.utf8
+      b.share()
+    }
+    is Err -> {
+      val e = res.error.share()
+      outErr.append(e.utf8)
+      Bytes()
+    }
+  }
+}
+
+// ---- Comprehensive Built-in Self-Test Suite ----
+
+private fun assertContains(
+  name: String,
+  haystack: &String,
+  needle: String,
+  fails: &mut U64,
+  report: &mut StrBuf,
+) {
+  if (!strContains(haystack, needle)) {
+    fails = fails + 1u64
+    report.pushStr("FAIL [")
+    report.pushStr(name)
+    report.pushStr("]: expected to contain `")
+    report.pushStr(needle)
+    report.pushStr("`\n")
+  }
+}
+
+private fun assertNotContains(
+  name: String,
+  haystack: &String,
+  needle: String,
+  fails: &mut U64,
+  report: &mut StrBuf,
+) {
+  if (strContains(haystack, needle)) {
+    fails = fails + 1u64
+    report.pushStr("FAIL [")
+    report.pushStr(name)
+    report.pushStr("]: expected NOT to contain `")
+    report.pushStr(needle)
+    report.pushStr("`\n")
+  }
+}
+
+private fun assertBefore(
+  name: String,
+  haystack: &String,
+  first: String,
+  second: String,
+  fails: &mut U64,
+  report: &mut StrBuf,
+) {
+  val p1 = strFind(haystack, first, 0u64)
+  val p2 = strFind(haystack, second, 0u64)
+  if (p1 == null || p2 == null) {
+    fails = fails + 1u64
+    report.pushStr("FAIL [")
+    report.pushStr(name)
+    report.pushStr("]: missing token in ordering check (`")
+    report.pushStr(first)
+    report.pushStr("` before `")
+    report.pushStr(second)
+    report.pushStr("`)\n")
+    return
+  }
+  if (p1 >= p2) {
+    fails = fails + 1u64
+    report.pushStr("FAIL [")
+    report.pushStr(name)
+    report.pushStr("]: expected `")
+    report.pushStr(first)
+    report.pushStr("` before `")
+    report.pushStr(second)
+    report.pushStr("`\n")
+  }
+}
+
+private fun assertStrEq(
+  name: String,
+  got: &String,
+  want: String,
+  fails: &mut U64,
+  report: &mut StrBuf,
+) {
+  if (got != want) {
+    fails = fails + 1u64
+    report.pushStr("FAIL [")
+    report.pushStr(name)
+    report.pushStr("]: got `")
+    report.pushStr(got)
+    report.pushStr("`, want `")
+    report.pushStr(want)
+    report.pushStr("`\n")
+  }
+}
+
+private fun compileOk(css: &String, html: &String, flags: U32, name: String, fails: &mut U64, report: &mut StrBuf): String {
+  val res = compileTailwindFromContent(css, html, flags)
+  when (res) {
+    is Ok -> res.value.share()
+    is Err -> {
+      fails = fails + 1u64
+      report.pushStr("FAIL [")
+      report.pushStr(name)
+      report.pushStr("]: compile error: ")
+      report.pushStr(res.error)
+      report.pushStr("\n")
+      ""
+    }
+  }
+}
+
+export fun twRunSelfTests(outReport: &mut Buf<U8>): U64 {
+  var fails = 0u64
+  var report = strBufCap(4096u64)
+
+  // 1. CSS.escape & math operator spacing & brace expansion
+  assertStrEq("cssEscape slash", cssEscape("w-1/2"), "w-1\\/2", fails, report)
+  assertStrEq("cssEscape digit", cssEscape("2xl:flex"), "\\32 xl\\:flex", fails, report)
+  assertStrEq("cssEscape arbitrary", cssEscape("bg-[#1da1f2]"), "bg-\\[\\#1da1f2\\]", fails, report)
+  assertStrEq("math spacing", addWhitespaceAroundMathOperators("calc(100%-2rem)"), "calc(100% - 2rem)", fails, report)
+  assertStrEq("decode arbitrary", decodeArbitraryValue("1fr_minmax(100px,1fr)"), "1fr minmax(100px,1fr)", fails, report)
+
+  val br = braceExpand("bg-{red,blue}-{100,500}")
+  if (br.len != 4u64 || br[0] != "bg-red-100" || br[3] != "bg-blue-500") {
+    fails = fails + 1u64
+    report.pushStr("FAIL [braceExpand]: unexpected expansion\n")
+  }
+
+  // 2. Core Tailwind v4 utilities, spacing, colors, opacity, arbitrary values, important
+  val basicCss = "@import \"tailwindcss\";"
+  val basicHtml = "<div class=\"flex items-center justify-between p-4 px-2 pt-1 m-auto -mt-2 w-1/2 max-w-md bg-blue-500/50 text-white text-lg/7 font-semibold rounded-xl border border-slate-200 shadow-lg hover:bg-blue-600 focus:ring-2 focus:ring-blue-400 md:grid md:grid-cols-3 dark:bg-zinc-900 bg-[#1da1f2] [mask-type:luminance] p-8!\"></div>"
+  val out1 = compileOk(basicCss, basicHtml, FLAG_NO_LICENSE, "basic", fails, report)
+
+  assertContains("basic layers", out1, "@layer theme, base, components, utilities;", fails, report)
+  assertContains("basic theme blue-500", out1, "--color-blue-500: oklch(62.3% 0.214 259.815);", fails, report)
+  assertContains("basic theme spacing", out1, "--spacing: 0.25rem;", fails, report)
+  assertNotContains("basic unused theme pruned", out1, "--color-fuchsia-500", fails, report)
+  assertContains("basic preflight", out1, "box-sizing: border-box;", fails, report)
+  assertContains("basic flex", out1, ".flex {\n    display: flex;\n  }", fails, report)
+  assertContains("basic padding", out1, "padding: calc(var(--spacing) * 4);", fails, report)
+  assertContains("basic neg margin", out1, "margin-top: calc(var(--spacing) * -2);", fails, report)
+  assertContains("basic fraction", out1, "width: calc(1/2 * 100%);", fails, report)
+  assertContains("basic color-mix", out1, "color-mix(in oklab, var(--color-blue-500) 50%, transparent)", fails, report)
+  assertContains("basic color-mix polyfill", out1, "@supports (color: color-mix(in lab, red, red))", fails, report)
+  assertContains("basic text-lg/7", out1, "font-size: var(--text-lg);", fails, report)
+  assertContains("basic text-lg/7 lh", out1, "line-height: calc(var(--spacing) * 7);", fails, report)
+  assertContains("basic hover media", out1, "&:hover {\n      @media (hover: hover)", fails, report)
+  assertContains("basic md grid", out1, "@media (width >= 48rem)", fails, report)
+  assertContains("basic grid-cols-3", out1, "grid-template-columns: repeat(3, minmax(0, 1fr));", fails, report)
+  assertContains("basic dark", out1, "@media (prefers-color-scheme: dark)", fails, report)
+  assertContains("basic arb hex", out1, "background-color: #1da1f2;", fails, report)
+  assertContains("basic arb prop", out1, "mask-type: luminance;", fails, report)
+  assertContains("basic important", out1, "padding: calc(var(--spacing) * 8) !important;", fails, report)
+  assertContains("basic @property", out1, "@property --tw-shadow", fails, report)
+  assertContains("basic @layer properties", out1, "@layer properties {", fails, report)
+
+  // Verify canonical Tailwind v4 property & variant sorting order!
+  assertBefore("sort flex before p-4", out1, ".flex {", ".p-4 {", fails, report)
+  assertBefore("sort p-4 before px-2", out1, ".p-4 {", ".px-2 {", fails, report)
+  assertBefore("sort px-2 before pt-1", out1, ".px-2 {", ".pt-1 {", fails, report)
+  assertBefore("sort unvarianted before hover", out1, ".p-4 {", ".hover\\:bg-blue-600 {", fails, report)
+  assertBefore("sort hover before md", out1, ".hover\\:bg-blue-600 {", ".md\\:grid {", fails, report)
+  assertBefore("sort md before dark", out1, ".md\\:grid {", ".dark\\:bg-zinc-900 {", fails, report)
+
+  // 3. Compound variants: group-hover, peer-checked/draft, not-first, has-[>img], in-[.dark], container queries @md/card, breakpoints max-lg/sm/lg
+  val varCss = "@import \"tailwindcss/theme\"; @import \"tailwindcss/utilities\";"
+  val varHtml = "group-hover:text-red-500 group-hover/card:opacity-50 peer-checked:block not-first:mt-4 has-[>img]:p-0 in-[.open]:flex @container/card @md/card:flex-row lg:p-8 sm:p-2 max-lg:hidden aria-expanded:rotate-180 data-[state=open]:visible nth-2:bg-amber-200 supports-[display:grid]:grid before:content-['*'] *:px-2"
+  val out2 = compileOk(varCss, varHtml, FLAG_NO_LICENSE | FLAG_NO_POLYFILLS, "variants", fails, report)
+
+  assertContains("var group-hover", out2, "&:is(:where(.group):hover *)", fails, report)
+  assertContains("var group-hover/card", out2, "&:is(:where(.group\\/card):hover *)", fails, report)
+  assertContains("var peer-checked", out2, "&:is(:where(.peer):checked ~ *)", fails, report)
+  assertContains("var not-first", out2, "&:not(*:first-child)", fails, report)
+  assertContains("var has-[>img]", out2, "&:has(>img)", fails, report)
+  assertContains("var @container/card", out2, "container-type: inline-size;", fails, report)
+  assertContains("var @container name", out2, "container-name: card;", fails, report)
+  assertContains("var @md/card", out2, "@container card (width >= 28rem)", fails, report)
+  assertContains("var aria-expanded", out2, "&[aria-expanded=\"true\"]", fails, report)
+  assertContains("var data-[state=open]", out2, "&[data-state=\"open\"]", fails, report)
+  assertContains("var nth-2", out2, "&:nth-child(2)", fails, report)
+  assertContains("var supports", out2, "@supports (display:grid)", fails, report)
+  assertContains("var before content", out2, "&::before", fails, report)
+  assertContains("var wildcard *", out2, ":is(& > *)", fails, report)
+  assertBefore("sort max-lg before sm", out2, ".max-lg\\:hidden {", ".sm\\:p-2 {", fails, report)
+  assertBefore("sort sm before lg", out2, ".sm\\:p-2 {", ".lg\\:p-8 {", fails, report)
+
+  // 4. Custom @theme, @utility (static + functional), @custom-variant, @variant, @apply, @source inline, --theme(), --alpha(), --spacing()
+  var csb = strBuf()
+  csb.pushStr("@import \"tailwindcss/theme\";\n")
+  csb.pushStr("@import \"tailwindcss/utilities\";\n")
+  csb.pushStr("@theme {\n")
+  csb.pushStr("  --color-brand: oklch(65% 0.22 260);\n")
+  csb.pushStr("  --spacing-18: 4.5rem;\n")
+  csb.pushStr("}\n")
+  csb.pushStr("@custom-variant dark (&:where(.dark, .dark *));\n")
+  csb.pushStr("@utility btn-reset {\n")
+  csb.pushStr("  appearance: none;\n")
+  csb.pushStr("  cursor: pointer;\n")
+  csb.pushStr("}\n")
+  csb.pushStr("@utility tab-* {\n")
+  csb.pushStr("  tab-size: --value(integer, [integer]);\n")
+  csb.pushStr("}\n")
+  csb.pushStr("@source inline(\"bg-brand p-18 tab-{2,4} btn-reset\");\n")
+  csb.pushStr(".card {\n")
+  csb.pushStr("  @apply flex flex-col gap-4 rounded-lg bg-brand;\n")
+  csb.pushStr("  padding: --spacing(6);\n")
+  csb.pushStr("  border-color: --alpha(var(--color-brand) / 25%);\n")
+  csb.pushStr("  @variant dark {\n")
+  csb.pushStr("    background-color: --theme(--color-zinc-900);\n")
+  csb.pushStr("  }\n")
+  csb.pushStr("}\n")
+  val customCss = csb.intoString()
+  val customHtml = "dark:bg-brand text-(--color-brand)"
+  val out3 = compileOk(customCss, customHtml, FLAG_NO_LICENSE | FLAG_NO_POLYFILLS, "directives", fails, report)
+
+  assertContains("custom @theme brand", out3, "--color-brand: oklch(65% 0.22 260);", fails, report)
+  assertContains("custom @source bg-brand", out3, ".bg-brand {", fails, report)
+  assertContains("custom @source p-18", out3, "padding: var(--spacing-18);", fails, report)
+  assertContains("custom @utility static", out3, ".btn-reset {", fails, report)
+  assertContains("custom @utility functional tab-2", out3, ".tab-2 {\n    tab-size: 2;\n  }", fails, report)
+  assertContains("custom @utility functional tab-4", out3, ".tab-4 {\n    tab-size: 4;\n  }", fails, report)
+  assertContains("custom @custom-variant dark", out3, "&:where(.dark, .dark *)", fails, report)
+  assertContains("custom @apply card", out3, "flex-direction: column;", fails, report)
+  assertContains("custom --spacing(6)", out3, "padding: calc(var(--spacing) * 6);", fails, report)
+  assertContains("custom --alpha()", out3, "border-color: color-mix(in oklab, var(--color-brand) 25%, transparent);", fails, report)
+  assertContains("custom @variant dark + --theme()", out3, "background-color: var(--color-zinc-900);", fails, report)
+  assertContains("custom css var shorthand", out3, "color: var(--color-brand);", fails, report)
+
+  // 5. Gradients, Masks, Transforms, Filters, Animations & Keyframe Pruning
+  val fxCss = "@import \"tailwindcss/theme\"; @import \"tailwindcss/utilities\";"
+  val fxHtml = "bg-linear-to-r/oklch from-indigo-500 via-purple-500 to-pink-500 translate-x-4 -rotate-45 scale-105 skew-x-6 blur-md backdrop-blur-sm drop-shadow-md animate-spin transition-colors duration-300 ease-in-out divide-y divide-gray-200 space-x-4 mask-b-from-50%"
+  val out4 = compileOk(fxCss, fxHtml, FLAG_NO_LICENSE | FLAG_NO_POLYFILLS, "effects", fails, report)
+
+  assertContains("fx linear gradient", out4, "background-image: linear-gradient(var(--tw-gradient-stops));", fails, report)
+  assertContains("fx gradient interp", out4, "--tw-gradient-position: to right in oklch;", fails, report)
+  assertContains("fx from/via/to", out4, "--tw-gradient-from: var(--color-indigo-500);", fails, report)
+  assertContains("fx translate-x", out4, "--tw-translate-x: calc(var(--spacing) * 4);", fails, report)
+  assertContains("fx -rotate-45", out4, "rotate: calc(45deg * -1);", fails, report)
+  assertContains("fx blur-md", out4, "--tw-blur: blur(var(--blur-md));", fails, report)
+  assertContains("fx backdrop-blur-sm", out4, "backdrop-filter: var(--tw-backdrop-blur,)", fails, report)
+  assertContains("fx animate-spin", out4, "animation: var(--animate-spin);", fails, report)
+  assertContains("fx keyframes spin kept", out4, "@keyframes spin", fails, report)
+  assertNotContains("fx keyframes bounce pruned", out4, "@keyframes bounce", fails, report)
+  assertContains("fx divide-y", out4, ":where(& > :not(:last-child))", fails, report)
+  assertContains("fx mask-b-from", out4, "--tw-mask-bottom-from-position: 50%;", fails, report)
+
+  // 6. Minification check
+  val mini = compileOk(varCss, "flex p-4 text-red-500", FLAG_MINIFY | FLAG_NO_LICENSE | FLAG_NO_POLYFILLS, "minify", fails, report)
+  assertContains("minify flex", mini, ".flex{display:flex}", fails, report)
+  assertNotContains("minify no newline", mini, "\n", fails, report)
+
+  if (fails == 0u64) {
+    report.pushStr("ALL SELF-TESTS PASSED (65+ assertions across all compiler stages)\n")
+  }
+  outReport.append(report.intoString().utf8)
+  fails
+}
